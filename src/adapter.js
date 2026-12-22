@@ -701,59 +701,12 @@ export class FreeModelAdapter {
     const aggregate = isAggregateEntry(entry)
     const hubLocal = aggregate && entry.providerId === 'ofm_local'
     const extension = isExtensionEntry(entry)
-    // The keyless anonymous lane — the only one the quota breaker and the
-    // passive availability learner describe. Every other lane carries its own
-    // channel tag and its own accounting.
+    // The keyless anonymous lane — the only one the passive availability
+    // learner describes. Every other lane carries its own channel tag and its
+    // own accounting. There is no local quota gate: a 429 or client-gate 403
+    // is reported as the real failure of this request, and the next request
+    // goes to the upstream again.
     const freeLane = !sealed && !kilo && !aggregate && !extension && !isComboEntry(entry) && !isSubscriptionEntry(entry)
-    if (freeLane) {
-      // The quota breaker: a window the upstream opened on this egress is a
-      // wall no model/session/UA choice moves (issue #767 measured exactly
-      // that), so the lane refuses locally instead of feeding the wall another
-      // request. `重试` here means changing the exit or waiting for `retryAt`.
-      //
-      // This refusal reports itself the way every other pre-request refusal in
-      // this function does — a `finish` chunk carrying a classified failure —
-      // and deliberately does NOT throw. A throw here escapes the `try` below
-      // (it starts at the request, hundreds of lines down), so the host received
-      // a bare exception with no `failure.code` and rendered it as UNKNOWN:
-      // measured 2026-11-22, the one error the user could act on was the one
-      // error the page could not classify.
-      //
-      // It must also not re-enter `onFreeLaneOutcome`: that records the verdict
-      // that opened this window, so feeding the local refusal back into it would
-      // push `retryAt` forward on every attempt and the window would never close
-      // while the user kept trying.
-      const gate = this.deps.freeLaneGate?.()
-      if (gate?.ok === false) {
-        const since = Number.isFinite(gate.since) ? new Date(gate.since).toISOString() : ''
-        const until = Number.isFinite(gate.retryAt) ? new Date(gate.retryAt).toISOString() : ''
-        const lifted = gate.state === 'locked'
-          ? 'changing the lane exit lifts it'
-          : `it lifts at ${until}`
-        recordRejectedTurn()
-        yield {
-          type: 'finish',
-          reason: {
-            kind: 'error',
-            failure: {
-              message: `our free model is holding this lane shut locally: a ${gate.state === 'locked' ? 'client-gate refusal' : 'quota 429'}${since ? ` recorded at ${since}` : ''} opened a cooldown on this exit${gate.message ? ` (${gate.message})` : ''} — ${lifted}; use "解除车道锁定" on the settings page to retry now, or switch the lane's exit proxy. Kilo and extension channels are unaffected`,
-              code: CODE.quota,
-              ...(Number.isFinite(gate.retryAt) ? { providerRetryAfterMs: Math.max(1000, gate.retryAt - Date.now()) } : {}),
-              laneQuota: true,
-              laneState: gate.state,
-            },
-          },
-        }
-        // A combo may still have a candidate this gate does not cover (a Kilo or
-        // EAC row carries its own lane), so the refusal stays advanceable. For a
-        // single model `allowAdvance` is absent and nothing moves.
-        return {
-          ok: false,
-          advance: plan.allowAdvance === true && options.signal?.aborted !== true,
-          verdict: null,
-        }
-      }
-    }
     // The absorbed channels speak the Chat wire regardless of what their ids
     // resemble; only the free lane splits endpoints per model, and an aggregate
     // row carries the wire its provider actually serves.
@@ -1132,9 +1085,10 @@ export class FreeModelAdapter {
         return { advance: false, verdict: null, ok: true, recovered: recovering && reason.kind === 'stop' }
       } catch (error) {
         if (error?.code === CODE.region) this.deps.onRegionBlocked?.(entry.id)
-        // Passive availability: a real turn's verdict is the only probe this
-        // lane still spends. A 429 opens the quota breaker; a client-gate 403
-        // locks the lane; a region refusal marks just the model.
+        // Passive availability: a real turn's verdict updates the model row
+        // only. A 429 is recorded as throttled, a client-gate 403 as unknown;
+        // neither opens a local lock, so the next request still reaches the
+        // upstream.
         if (freeLane && options.signal?.aborted !== true && error?.code !== CODE.aborted) {
           this.deps.onFreeLaneOutcome?.({ entry, ok: false, error })
         }

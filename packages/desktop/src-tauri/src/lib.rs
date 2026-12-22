@@ -60,6 +60,13 @@ fn titlebar_script(origin: &str) -> String {
     )
 }
 
+// The shell only loads its own local splash and loopback management pages. On
+// some Windows machines the WebView2 renderer sandbox never completes
+// AddScriptToExecuteOnDocumentCreated, leaving the splash window black; the
+// default browser arguments plus `--no-sandbox` keep the webview initialising.
+#[cfg(windows)]
+const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --no-sandbox";
+
 fn start_service(app: &tauri::AppHandle) -> Result<String, String> {
     let resources = if cfg!(debug_assertions) {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
@@ -196,7 +203,7 @@ fn show_main(app: &tauri::AppHandle, address: &str) -> tauri::Result<()> {
             )
         })
         .unwrap_or(((1280.0, 800.0), (960.0, 560.0)));
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("Our Free Model")
         .background_color(startup_background(app))
         .inner_size(width, height)
@@ -213,8 +220,10 @@ fn show_main(app: &tauri::AppHandle, address: &str) -> tauri::Result<()> {
         .on_new_window(|url, _| {
             if let Err(message) = external::open_external(&url) { eprintln!("{message}"); }
             tauri::webview::NewWindowResponse::Deny
-        })
-        .build()?;
+        });
+    #[cfg(windows)]
+    { builder = builder.additional_browser_args(WEBVIEW_BROWSER_ARGS); }
+    builder.build()?;
     Ok(())
 }
 
@@ -280,11 +289,13 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_existing(app)))
         .setup(|app| {
             app.manage(ServiceState::default());
-            let splash = WebviewWindowBuilder::new(app, "splash", WebviewUrl::App("splash.html".into()))
+            let mut splash_builder = WebviewWindowBuilder::new(app, "splash", WebviewUrl::App("splash.html".into()))
                 .title("Our Free Model").inner_size(400.0, 300.0).center()
                 .background_color(theme_background(tauri::Theme::Dark))
-                .resizable(false).decorations(false).always_on_top(true).skip_taskbar(true)
-                .build()?;
+                .resizable(false).decorations(false).always_on_top(true).skip_taskbar(true);
+            #[cfg(windows)]
+            { splash_builder = splash_builder.additional_browser_args(WEBVIEW_BROWSER_ARGS); }
+            let splash = splash_builder.build()?;
             if let Ok(theme) = splash.theme() {
                 let _ = splash.set_background_color(Some(theme_background(theme)));
             }
@@ -321,11 +332,13 @@ pub fn run() {
                 if let Err(message) = result {
                     stop_service(&handle);
                     let message = serde_json::to_string(&message).unwrap();
-                    let _ = WebviewWindowBuilder::new(&handle, "main", WebviewUrl::App("error.html".into()))
+                    let mut error_builder = WebviewWindowBuilder::new(&handle, "main", WebviewUrl::App("error.html".into()))
                         .title("Our Free Model — 启动失败").inner_size(620.0, 300.0).center()
                         .background_color(startup_background(&handle))
-                        .initialization_script(format!("document.addEventListener('DOMContentLoaded',()=>{{document.getElementById('reason').textContent={message};}})"))
-                        .build();
+                        .initialization_script(format!("document.addEventListener('DOMContentLoaded',()=>{{document.getElementById('reason').textContent={message};}})"));
+                    #[cfg(windows)]
+                    { error_builder = error_builder.additional_browser_args(WEBVIEW_BROWSER_ARGS); }
+                    let _ = error_builder.build();
                 }
                 if let Some(splash) = handle.get_webview_window("splash") { let _ = splash.close(); }
                 });

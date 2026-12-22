@@ -1,14 +1,15 @@
 /**
- * The free lane's quota discipline (issues #708/#767):
+ * The free lane has no local quota lock:
  *
- * 1. one real 429 opens the breaker with the upstream's `Retry-After`;
- * 2. while it is open, further turns are refused locally — the wall sees no
- *    second request, whatever model or session the caller picks;
- * 3. the manual probe refuses for the same reason instead of spending the
- *    next window;
- * 4. the "exit changed" clear reopens the lane exactly once;
- * 5. a real success clears a stale breaker and records passive availability;
- * 6. the client gate (403 FreeTierError) locks the lane without a window.
+ * 1. one real 429 fails that turn with the quota code — it does not open a
+ *    local breaker;
+ * 2. the next turn (same or different session) still reaches the upstream and
+ *    reports whatever the upstream answers;
+ * 3. a manual probe always sends its real request, even right after a 429;
+ * 4. a client-gate 403 (FreeTierError) fails that turn, is recorded as unknown
+ *    (never "unavailable"), and does not lock the lane;
+ * 5. a legacy lane lock persisted by an older build is ignored and cleared;
+ * 6. a real success records passive availability and keeps the lane open.
  *
  * Everything runs against a loopback fixture; no live traffic.
  * Run: node scripts/free-lane-quota-test.mjs
@@ -18,7 +19,6 @@ import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { once } from 'node:events'
 
 process.env.OUR_FREE_MODEL_FREE_TRANSPORT = 'node'
 
@@ -62,6 +62,7 @@ process.env.OUR_FREE_MODEL_BASE = `http://127.0.0.1:${port}`
 
 const { createRuntimeStores, createModelRuntime } = await import('../src/core/runtime.js')
 const { CODE } = await import('../src/http.js')
+const { STATE } = await import('../src/probe.js')
 
 const stores = createRuntimeStores({ dataDir, logger: { warn: () => {} } })
 const runtime = createModelRuntime({
@@ -73,18 +74,17 @@ const adapter = runtime.adapter
 const entry = runtime.catalog.find(row => row.id === 'deepseek-v4.1-flash-free')
 assert.ok(entry, 'the fallback roster carries the DeepSeek free model')
 
-const turn = () => {
+const turn = (sessionId = 'quota:probe') => {
   const chunks = []
   const stream = adapter.stream({
     model: entry.id,
     messages: [{ role: 'user', content: 'ping' }],
-    sessionId: 'quota:probe',
+    sessionId,
   }, entry, runtime.state())
   return (async () => {
     try {
       for await (const chunk of stream) chunks.push(chunk)
     } catch (error) {
-      // The gate refusals throw; upstream failures surface as a finish event.
       return { ok: false, code: error?.code, failure: error, message: String(error?.message ?? error) }
     }
     const failed = chunks.find(chunk => chunk.type === 'finish' && chunk.reason?.kind === 'error')
@@ -96,107 +96,90 @@ const turn = () => {
   })()
 }
 
-console.log('=== 1. one real 429 opens the breaker with the upstream window ===')
+console.log('=== 1. a real 429 fails that turn but opens no local breaker ===')
 {
   script.push({ status: 429, headers: { 'retry-after': '120' }, body: { type: 'error', error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go' } } })
   const first = await turn()
   check('the turn fails with the quota code', [first.ok, first.code], [false, CODE.quota])
   check('exactly one request reached the wall', turns.length, 1)
   const lane = stores.availability.get().lane
-  check('the breaker is open', [lane?.state, typeof lane?.retryAt], ['quota', 'number'])
-  check('the window honours Retry-After', lane.retryAt > Date.now() + 110_000 && lane.retryAt <= Date.now() + 121_000, true)
+  check('no lane lock is written', [lane?.state ?? 'ok', lane?.retryAt], ['ok', undefined])
+  check('the gate stays open', runtime.laneGate(), { ok: true })
   check('the refused model reads throttled', stores.availability.get().results[entry.id]?.state, 'throttled')
 }
 
-console.log('\n=== 2. further turns are refused locally; the wall sees nothing ===')
+console.log('\n=== 2. the next turn still goes to the real upstream ===')
 {
   const before = turns.length
+  script.push({ status: 429, body: { type: 'error', error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached.' } } })
   const second = await turn()
-  check('the second turn is refused with quota', [second.ok, second.code, second.failure?.laneQuota], [false, CODE.quota, true])
-  // The refusal is the plugin's own hold, not an upstream message, so it says so
-  // and points at the control that ends it. Assert the facts the user needs
-  // rather than one phrasing: when it lifts, and how to end it early.
-  check('the message names when the hold lifts', /it lifts at/i.test(second.message), true)
-  check('the message names the release control', /解除车道锁定/.test(second.message), true)
-  check('the message says the hold is local', /holding this lane shut locally/i.test(second.message), true)
-  check('the wall received no second request', turns.length, before)
-  const third = await turn()
-  check('a different session is refused too (per-IP window)', [third.ok, turns.length], [false, before])
+  check('the second turn is the upstream 429, not a local refusal', [second.ok, second.code, second.failure?.laneQuota], [false, CODE.quota, undefined])
+  check('the wall received the second request', turns.length, before + 1)
+  script.push({ sse: true })
+  const third = await turn('quota:other-session')
+  check('a different session is also sent and can succeed', [third.ok, turns.length], [true, before + 2])
 }
 
-console.log('\n=== 3. the manual probe refuses while the window is open ===')
+console.log('\n=== 3. a manual probe always sends its real request ===')
 {
-  const outcome = await runtime.refreshAvailability(true)
-  check('the probe is skipped with the window named', [outcome.skipped, Number.isFinite(outcome.retryAt), turns.length], ['quota', true, turns.length])
+  script.push({ status: 429, body: { type: 'error', error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached.' } } })
+  await turn()
+  const before = turns.length
+  script.push({ sse: true })
+  const outcome = await runtime.refreshAvailability(true, { model: entry.id })
+  check('the probe ran instead of being skipped', [outcome?.skipped, turns.length], [undefined, before + 1])
+  check('the probe result was recorded', outcome?.[entry.id]?.state, STATE.available)
 }
 
-console.log('\n=== 4. clearing the breaker reopens the lane exactly once ===')
+console.log('\n=== 4. a client-gate 403 fails that turn without locking the lane ===')
 {
-  check('the clear reports that it cleared', runtime.clearLaneBreaker(), true)
-  check('a second clear is a no-op', runtime.clearLaneBreaker(), false)
-  check('the gate is open again', runtime.laneGate().ok, true)
+  script.push({ status: 403, body: { type: 'error', error: { type: 'FreeTierError', message: "OpenCode's free tier can only be used from within OpenCode" } } })
+  const locked = await turn()
+  check('the turn fails with the lane-lock code', [locked.ok, locked.code], [false, CODE.laneLocked])
+  check('the lane state stays open', stores.availability.get().lane?.state ?? 'ok', 'ok')
+  check('the passive row is unknown, not unavailable', stores.availability.get().results[entry.id]?.state, STATE.unknown)
+  const before = turns.length
+  script.push({ sse: true })
+  const again = await turn()
+  check('the next turn is sent to the wall and answers', [again.ok, turns.length], [true, before + 1])
 }
 
-console.log('\n=== 5. a real success clears stale state and records passive availability ===')
+console.log('\n=== 5. a legacy lane lock persisted by an older build is cleared on load ===')
 {
+  stores.availability.edit(value => ({
+    ...value,
+    lane: { state: 'quota', at: Date.now(), retryAt: Date.now() + 30 * 60_000, message: 'Free usage limit reached.' },
+    manualResults: {
+      ...value.manualResults,
+      [entry.id]: { state: STATE.unknown, source: 'manual', at: Date.now(), detail: 'our free model is holding this lane shut locally: a quota 429 opened a cooldown' },
+    },
+    results: {
+      ...value.results,
+      [entry.id]: { state: STATE.throttled, source: 'passive', at: Date.now() },
+    },
+  }))
+  stores.availability.flush()
+  const reloaded = createModelRuntime({
+    ...stores,
+    logger: { warn: () => {}, info: () => {} },
+    onTopology: () => {},
+  })
+  check('the stale lock is gone from disk', stores.availability.get().lane?.state, 'ok')
+  check('old local-gate refusals are not replayed as test failures', stores.availability.get().manualResults?.[entry.id], undefined)
+  check('the reloaded gate is open', reloaded.laneGate(), { ok: true })
+  check('clearing again is a no-op', reloaded.clearLaneBreaker(), false)
+  reloaded.dispose()
+}
+
+console.log('\n=== 6. a real success records passive availability ===')
+{
+  stores.availability.edit(value => ({ ...value, results: { ...value.results, [entry.id]: { state: STATE.throttled, source: 'passive', at: 1 } } }))
   script.push({ sse: true })
   const good = await turn()
   check('the turn answers', good.ok, true)
   const row = stores.availability.get().results[entry.id]
   check('the model reads available from live traffic', [row?.state, row?.source], ['available', 'passive'])
-  check('the breaker stays clear', stores.availability.get().lane?.state ?? 'ok', 'ok')
-}
-
-console.log('\n=== 6. the client gate locks the lane without a window ===')
-{
-  script.push({ status: 403, body: { type: 'error', error: { type: 'FreeTierError', message: "OpenCode's free tier can only be used from within OpenCode" } } })
-  const locked = await turn()
-  check('the turn fails with the lane-lock code', [locked.ok, locked.code], [false, CODE.laneLocked])
-  check('the breaker reads locked', stores.availability.get().lane?.state, 'locked')
-  const before = turns.length
-  const again = await turn()
-  check('the next turn is refused locally', [again.ok, again.code, again.failure?.laneState], [false, CODE.quota, 'locked'])
-  check('the wall saw no retry', turns.length, before)
-  runtime.clearLaneBreaker()
-}
-
-console.log('\n=== 7. an oversized Retry-After cannot hold the lane for a day ===')
-{
-  // Measured 2026-11-22: one 429 carrying `Retry-After: 70411` opened a
-  // 19.6-hour window on an exit that answered 200 seventeen minutes later. The
-  // header is attacker-adjacent (a CDN or WAF can set it), so it is clamped on
-  // write; a row already on disk from an older build is clamped on read too.
-  const before = turns.length
-  script.push({ status: 429, headers: { 'retry-after': '70411' }, body: { type: 'error', error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached.' } } })
-  const capped = await turn()
-  check('the turn still fails with quota', [capped.ok, capped.code], [false, CODE.quota])
-  check('exactly one request reached the wall', turns.length, before + 1)
-  const lane = stores.availability.get().lane
-  check('the written window is clamped to 30 minutes', lane.retryAt - Date.now() <= 30 * 60 * 1000 + 5_000, true)
-
-  // A row recorded by an older build: 19.6 hours counted from a verdict taken now.
-  const since = Date.now()
-  stores.availability.edit(value => ({
-    ...value,
-    lane: { state: 'quota', at: since, retryAt: since + 19.6 * 3600e3, message: 'Free usage limit reached.' },
-  }))
-  const gate = runtime.laneGate()
-  check('a stale oversized row reads as a 30-minute window', gate.ok === false && gate.retryAt - since <= 30 * 60 * 1000 + 1_000, true)
-  check('the gate reports when the verdict was taken', gate.since, since)
-  runtime.clearLaneBreaker()
-}
-
-console.log('\n=== 8. Retry-After in HTTP-date form is honoured ===')
-{
-  const retryAt = new Date(Date.now() + 90_000).toUTCString()
-  const before = turns.length
-  script.push({ status: 429, headers: { 'retry-after': retryAt }, body: { type: 'error', error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached.' } } })
-  const dated = await turn()
-  check('the dated 429 still fails with quota', [dated.ok, dated.code], [false, CODE.quota])
-  check('exactly one request reached the wall', turns.length, before + 1)
-  const lane = stores.availability.get().lane
-  check('the breaker honours the HTTP-date window', lane.retryAt > Date.now() + 80_000 && lane.retryAt <= Date.now() + 91_000, true)
-  runtime.clearLaneBreaker()
+  check('the lane stays open', stores.availability.get().lane?.state ?? 'ok', 'ok')
 }
 
 server.close()

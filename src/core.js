@@ -258,13 +258,6 @@ var FALLBACK_CATALOG = buildCatalog([
   "nemotron-3.5-super-vl-free",
   "flint-40b-free"
 ]);
-var LANE_QUOTA_DEFAULT_MS = 6 * 60 * 60 * 1e3;
-var LANE_QUOTA_MAX_MS = 30 * 60 * 1e3;
-function laneWindowFor(retryAfterMs) {
-  const asked = Number(retryAfterMs);
-  if (!Number.isFinite(asked) || asked <= 0) return LANE_QUOTA_DEFAULT_MS;
-  return Math.min(Math.trunc(asked), LANE_QUOTA_MAX_MS);
-}
 function createRuntimeStores({ dataDir, logger = console }) {
   if (typeof dataDir !== "string" || !path.isAbsolute(dataDir)) {
     throw new TypeError("dataDir must be an absolute path");
@@ -400,31 +393,44 @@ function createModelRuntime({
   function laneRow() {
     return availability.get().lane ?? null;
   }
-  function setLaneState(laneState, extra = {}) {
-    availability.edit((value) => ({ ...value, lane: { state: laneState, at: Date.now(), ...extra } }));
-    availability.flush();
-    emitTopology();
-  }
-  function laneGate() {
-    const lane = laneRow();
-    if (!lane || lane.state === "ok" || lane.state === void 0) return { ok: true };
-    if (lane.state === "quota") {
-      if (!Number.isFinite(lane.retryAt) || lane.retryAt <= Date.now()) return { ok: true };
-      const recorded = Number.isFinite(lane.at) ? lane.at : lane.retryAt;
-      const retryAt = Math.min(lane.retryAt, recorded + LANE_QUOTA_MAX_MS);
-      if (retryAt <= Date.now()) return { ok: true };
-      return { ok: false, state: "quota", retryAt, since: lane.at, message: lane.message ?? "" };
-    }
-    if (lane.state === "locked") {
-      return { ok: false, state: "locked", since: lane.at, message: lane.message ?? "" };
-    }
-    return { ok: true };
-  }
   function clearLaneBreaker() {
     const lane = laneRow();
-    if (!lane || lane.state === "ok") return false;
-    setLaneState("ok");
+    if (!lane || lane.state === "ok" || lane.state === void 0) return false;
+    availability.edit((value) => ({ ...value, lane: { state: "ok", at: Date.now() } }));
+    availability.flush();
+    emitTopology();
     return true;
+  }
+  clearLaneBreaker();
+  {
+    const staleHold = /^our free model is holding this lane shut locally/;
+    const dropRefusals = (rows) => {
+      if (!rows) return { rows, changed: false };
+      const kept = {};
+      let changed = false;
+      for (const [id, row] of Object.entries(rows)) {
+        if (staleHold.test(String(row?.detail ?? ""))) {
+          changed = true;
+          continue;
+        }
+        kept[id] = row;
+      }
+      return { rows: kept, changed };
+    };
+    const current = availability.get();
+    const manual = dropRefusals(current.manualResults);
+    const passive = dropRefusals(current.results);
+    if (manual.changed || passive.changed) {
+      availability.edit((value) => ({
+        ...value,
+        ...manual.changed ? { manualResults: manual.rows } : {},
+        ...passive.changed ? { results: passive.rows } : {}
+      }));
+      availability.flush();
+    }
+  }
+  function laneGate() {
+    return { ok: true };
   }
   function recordPassiveResult(model, resultState, extra = {}) {
     availability.edit((value) => ({
@@ -439,21 +445,16 @@ function createModelRuntime({
   function noteFreeLaneOutcome({ entry, ok, error } = {}) {
     if (disposed || !entry || entry.channel) return;
     if (ok === true) {
-      const lane = laneRow();
-      if (lane && lane.state !== "ok") setLaneState("ok");
       recordPassiveResult(entry.id, STATE.available);
       return;
     }
     const code = error?.code;
     if (code === CODE.quota) {
-      const retryAt = Date.now() + laneWindowFor(error?.providerRetryAfterMs);
-      setLaneState("quota", { retryAt, message: String(error?.message ?? "free usage limit reached").slice(0, 300) });
       recordPassiveResult(entry.id, STATE.throttled);
       return;
     }
     if (code === CODE.laneLocked) {
-      setLaneState("locked", { message: String(error?.message ?? "the free tier answers this client only").slice(0, 300) });
-      recordPassiveResult(entry.id, STATE.unavailable);
+      recordPassiveResult(entry.id, STATE.unknown, { detail: String(error?.message ?? "the free tier answers this client only").slice(0, 200) });
       return;
     }
     if (code === CODE.region) recordPassiveResult(entry.id, STATE.regionBlocked);
@@ -478,7 +479,6 @@ function createModelRuntime({
       if (!disposed) recordTurn(stats, record);
     },
     warn: (message) => logger.warn?.(message) ?? logger.log?.(message),
-    freeLaneGate: laneGate,
     onFreeLaneOutcome: noteFreeLaneOutcome,
     onRegionBlocked: (modelId) => {
       if (!disposed) recordPassiveResult(modelId, STATE.regionBlocked);
@@ -629,7 +629,6 @@ function createModelRuntime({
   }
   let probeRound = null;
   let probeRoundGeneration = 0;
-  let probeBackoffUntil = 0;
   async function runProbeRound(onlyModel) {
     const generation = egressGeneration;
     const probeable = catalog.filter((entry) => !entry.channel && !isComboEntry(entry));
@@ -656,22 +655,11 @@ function createModelRuntime({
     if (disposed || generation !== egressGeneration) return {};
     availability.update({ at: Date.now(), egress });
     availability.flush();
-    const verdicts = Object.values(results);
-    const allThrottled = verdicts.length > 0 && verdicts.every((row) => row.state === STATE.throttled);
-    if (allThrottled) {
-      probeBackoffUntil = Date.now() + 30 * 6e4;
-      logger.warn?.("our-free-model: the manual probe hit the lane quota; the breaker now carries the window");
-    } else {
-      probeBackoffUntil = 0;
-    }
     emitTopology();
     return results;
   }
   async function refreshAvailability(force = false, { model } = {}) {
     if (disposed) return {};
-    if (!force && probeBackoffUntil > Date.now()) return { skipped: "quota", retryAt: probeBackoffUntil };
-    const gate = laneGate();
-    if (!gate.ok) return { skipped: gate.state, retryAt: gate.retryAt, message: gate.message };
     if (probeRound !== null && probeRoundGeneration === egressGeneration) return probeRound;
     probeRoundGeneration = egressGeneration;
     const round = runProbeRound(model);
@@ -701,7 +689,6 @@ function createModelRuntime({
         lane: { state: "ok", at: Date.now() }
       }));
       availability.flush();
-      probeBackoffUntil = 0;
       emitTopology();
       logger.info?.(`our-free-model: egress changed to ${seen.ip}${seen.country ? ` (${seen.country})` : ""}; previous availability marked stale`);
     }

@@ -22,38 +22,6 @@ const FALLBACK_CATALOG = buildCatalog([
   'nemotron-3.5-lightning-free', 'nemotron-3.5-super-vl-free', 'flint-40b-free',
 ])
 
-/**
- * The free lane's quota breaker default (issue #708/#767): the upstream counts
- * usage per egress IP and answers an exhausted one with `FreeUsageLimitError`
- * and a `Retry-After` of hours. When a response carries no usable
- * `Retry-After`, the lane assumes this window rather than re-asking.
- */
-const LANE_QUOTA_DEFAULT_MS = 6 * 60 * 60 * 1000
-
-/**
- * How long a breaker may refuse traffic on one `Retry-After`'s word.
- *
- * The header is attacker-adjacent data: it arrives from the upstream, but also
- * from any CDN, WAF or proxy in front of it, and `Date.now() + retryAfter` was
- * taken at face value. Measured 2026-11-22: one 429 carrying `Retry-After:
- * 70411` opened a 19.6-hour window on an exit that answered 200 seventeen
- * minutes later — and because the gate sits in front of every request, that
- * lock was self-fulfilling for the rest of the day.
- *
- * 30 minutes is the same ceiling `src/route/classify.js` already applies to
- * this exact header (`MAX_PROVIDER_COOLDOWN_MS`). Being wrong here is cheap:
- * the worst case is one refused request that finds the wall still standing and
- * re-opens the window. Being wrong the other way costs the user a day.
- */
-const LANE_QUOTA_MAX_MS = 30 * 60 * 1000
-
-/** Clamp an upstream-requested window into `(0, LANE_QUOTA_MAX_MS]`. */
-function laneWindowFor(retryAfterMs) {
-  const asked = Number(retryAfterMs)
-  if (!Number.isFinite(asked) || asked <= 0) return LANE_QUOTA_DEFAULT_MS
-  return Math.min(Math.trunc(asked), LANE_QUOTA_MAX_MS)
-}
-
 /** 路径由产品入口决定；核心不解析 DSH_HOME，也不发现宿主服务。 */
 export function createRuntimeStores({ dataDir, logger = console }) {
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) {
@@ -211,54 +179,53 @@ export function createModelRuntime({
   }
   const emitTopology = () => { if (!disposed) onTopology() }
 
-  // ── the free lane's quota breaker and passive availability (#708/#767) ──────
-  /**
-   * The upstream counts the free tier per egress IP, and a burned one answers
-   * every request — any model, any session — with `FreeUsageLimitError` and a
-   * `Retry-After` of hours. Before the breaker, the lane learned this by
-   * spending probes against the wall; now the wall is recorded once, from real
-   * traffic, and every later request is refused locally until the window ends.
-   * `state`:
-   *   - `ok`      — no verdict against the current exit.
-   *   - `quota`   — a real 429; `retryAt` is when the window ends.
-   *   - `locked`  — the client gate (`FreeTierError`): no window, waiting
-   *                 cannot help; a lane-exit change clears it.
-   * An egress change clears the state either way: a new exit is a new bucket.
-   */
+  // ── the free lane's passive availability (#708) ─────────────────────────────
+  // The local quota breaker is intentionally disabled. A 429 or a client-gate
+  // 403 from the upstream is returned to that caller as the real failure, but
+  // it never locks the lane or refuses later turns/tests locally: every request
+  // goes to the upstream and reports what the upstream actually answered.
   function laneRow() {
     return availability.get().lane ?? null
   }
-  function setLaneState(laneState, extra = {}) {
-    availability.edit(value => ({ ...value, lane: { state: laneState, at: Date.now(), ...extra } }))
-    availability.flush()
-    emitTopology()
-  }
-  function laneGate() {
-    const lane = laneRow()
-    if (!lane || lane.state === 'ok' || lane.state === undefined) return { ok: true }
-    if (lane.state === 'quota') {
-      if (!Number.isFinite(lane.retryAt) || lane.retryAt <= Date.now()) return { ok: true }
-      // Clamp on read as well as on write. A window recorded by an older build
-      // (or by this one before the cap existed) is already on disk, and the cap
-      // is worthless if it only governs new verdicts: measured 2026-11-22, one
-      // such row refused every request for 19.6 hours while the upstream was
-      // answering 200. `at` is when the verdict was taken, so the effective
-      // deadline is at most `LANE_QUOTA_MAX_MS` after it.
-      const recorded = Number.isFinite(lane.at) ? lane.at : lane.retryAt
-      const retryAt = Math.min(lane.retryAt, recorded + LANE_QUOTA_MAX_MS)
-      if (retryAt <= Date.now()) return { ok: true }
-      return { ok: false, state: 'quota', retryAt, since: lane.at, message: lane.message ?? '' }
-    }
-    if (lane.state === 'locked') {
-      return { ok: false, state: 'locked', since: lane.at, message: lane.message ?? '' }
-    }
-    return { ok: true }
-  }
   function clearLaneBreaker() {
     const lane = laneRow()
-    if (!lane || lane.state === 'ok') return false
-    setLaneState('ok')
+    if (!lane || lane.state === 'ok' || lane.state === undefined) return false
+    availability.edit(value => ({ ...value, lane: { state: 'ok', at: Date.now() } }))
+    availability.flush()
+    emitTopology()
     return true
+  }
+  // A lock persisted by an older build must not survive the upgrade: drop it
+  // on load, then never write one again.
+  clearLaneBreaker()
+  // Tests refused by the old local gate were never upstream verdicts; drop
+  // those rows so the model list does not replay them as real failures.
+  {
+    const staleHold = /^our free model is holding this lane shut locally/
+    const dropRefusals = rows => {
+      if (!rows) return { rows, changed: false }
+      const kept = {}
+      let changed = false
+      for (const [id, row] of Object.entries(rows)) {
+        if (staleHold.test(String(row?.detail ?? ''))) { changed = true; continue }
+        kept[id] = row
+      }
+      return { rows: kept, changed }
+    }
+    const current = availability.get()
+    const manual = dropRefusals(current.manualResults)
+    const passive = dropRefusals(current.results)
+    if (manual.changed || passive.changed) {
+      availability.edit(value => ({
+        ...value,
+        ...manual.changed ? { manualResults: manual.rows } : {},
+        ...passive.changed ? { results: passive.rows } : {},
+      }))
+      availability.flush()
+    }
+  }
+  function laneGate() {
+    return { ok: true }
   }
   function recordPassiveResult(model, resultState, extra = {}) {
     availability.edit(value => ({
@@ -273,23 +240,18 @@ export function createModelRuntime({
   function noteFreeLaneOutcome({ entry, ok, error } = {}) {
     if (disposed || !entry || entry.channel) return
     if (ok === true) {
-      // A real success is the strongest signal the lane is open: clear any
-      // breaker and record the model available from live traffic.
-      const lane = laneRow()
-      if (lane && lane.state !== 'ok') setLaneState('ok')
       recordPassiveResult(entry.id, STATE.available)
       return
     }
     const code = error?.code
     if (code === CODE.quota) {
-      const retryAt = Date.now() + laneWindowFor(error?.providerRetryAfterMs)
-      setLaneState('quota', { retryAt, message: String(error?.message ?? 'free usage limit reached').slice(0, 300) })
       recordPassiveResult(entry.id, STATE.throttled)
       return
     }
+    // The client-gate 403 is recorded as unknown, never as "unavailable":
+    // availability must not hide the model from routing on its own.
     if (code === CODE.laneLocked) {
-      setLaneState('locked', { message: String(error?.message ?? 'the free tier answers this client only').slice(0, 300) })
-      recordPassiveResult(entry.id, STATE.unavailable)
+      recordPassiveResult(entry.id, STATE.unknown, { detail: String(error?.message ?? 'the free tier answers this client only').slice(0, 200) })
       return
     }
     if (code === CODE.region) recordPassiveResult(entry.id, STATE.regionBlocked)
@@ -313,7 +275,6 @@ export function createModelRuntime({
     },
     recordTurn: record => { if (!disposed) recordTurn(stats, record) },
     warn: message => logger.warn?.(message) ?? logger.log?.(message),
-    freeLaneGate: laneGate,
     onFreeLaneOutcome: noteFreeLaneOutcome,
     onRegionBlocked: modelId => { if (!disposed) recordPassiveResult(modelId, STATE.regionBlocked) },
     // Automatic probing is disabled by owner policy: a region refusal from a
@@ -479,7 +440,6 @@ export function createModelRuntime({
 
   let probeRound = null
   let probeRoundGeneration = 0
-  let probeBackoffUntil = 0
   /**
    * One probe, one model — never a round.
    *
@@ -487,9 +447,8 @@ export function createModelRuntime({
    * the upstream counts those the same as real turns: one button press spent
    * the lane's whole per-IP window (issue #708). Since then availability is
    * learned passively from real traffic, and the only probe left is this one:
-   * the model the caller names, or the pinned head of the roster. The quota
-   * breaker refuses the probe while a window is open — checking again cannot
-   * change the answer, only spend the exit's next window sooner.
+   * the model the caller names, or the pinned head of the roster. It is never
+   * skipped by a local cooldown: a manual probe always sends a real request.
    */
   async function runProbeRound(onlyModel) {
     const generation = egressGeneration
@@ -525,22 +484,11 @@ export function createModelRuntime({
     if (disposed || generation !== egressGeneration) return {}
     availability.update({ at: Date.now(), egress })
     availability.flush()
-    const verdicts = Object.values(results)
-    const allThrottled = verdicts.length > 0 && verdicts.every(row => row.state === STATE.throttled)
-    if (allThrottled) {
-      probeBackoffUntil = Date.now() + 30 * 60_000
-      logger.warn?.('our-free-model: the manual probe hit the lane quota; the breaker now carries the window')
-    } else {
-      probeBackoffUntil = 0
-    }
     emitTopology()
     return results
   }
   async function refreshAvailability(force = false, { model } = {}) {
     if (disposed) return {}
-    if (!force && probeBackoffUntil > Date.now()) return { skipped: 'quota', retryAt: probeBackoffUntil }
-    const gate = laneGate()
-    if (!gate.ok) return { skipped: gate.state, retryAt: gate.retryAt, message: gate.message }
     if (probeRound !== null && probeRoundGeneration === egressGeneration) return probeRound
     probeRoundGeneration = egressGeneration
     const round = runProbeRound(model)
@@ -566,7 +514,6 @@ export function createModelRuntime({
         lane: { state: 'ok', at: Date.now() },
       }))
       availability.flush()
-      probeBackoffUntil = 0
       emitTopology()
       // 出口变更即换桶：额度断路器与客户端锁随旧出口一起失效（issue #708 的
       // 换出口思路），但这是用户显式改出口触发的，一次出口变更只清一次。

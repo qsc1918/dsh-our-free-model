@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createWorkbench } from '../../standalone/workbench.mjs'
-import { createWorkbenchLibrary } from '../../standalone/library.mjs'
+import { createWorkbenchLibrary, resolveWorkbenchDataDir } from '../../standalone/library.mjs'
+import { createAgentSessionGraph } from '../../standalone/agent-sessions.mjs'
 import { serveCandidateRpc, isCandidatePageResource } from '../../../src/plugin-platform/dist/host.mjs'
 import { rejectionFor } from '../../../src/trust.js'
 import { createProductLocalHub } from './product.mjs'
@@ -93,6 +94,7 @@ export function createPluginStudio({
   gateway, localHubOptions, nativeCandidate, eacAuth, testModel, onReady, assetsDirectory = webRoot,
   getForward, forwardKey, getAgentOrigin, version, usageStats, workbenchOptions = {},
 }) {
+  if (dataDir) dataDir = resolveWorkbenchDataDir(dataDir)
   let assets
   const staticAssets = () => {
     if (assets === undefined) assets = loadAssets(assetsDirectory)
@@ -105,6 +107,7 @@ export function createPluginStudio({
     key: forwardKey,
     modelRows: () => runtime.publicModelRows(),
   }) : null
+  const agentSessions = dataDir ? createAgentSessionGraph({ dataDir, ...(workbench ? { workbench } : {}) }) : undefined
   const library = workbench ? createWorkbenchLibrary({ dataDir, workbench }) : null
   workbench?.setLibrary(library)
   let closed = false
@@ -240,6 +243,13 @@ export function createPluginStudio({
         if (!workbench) return json(res, 503, { error: { code: 'WORKBENCH_UNAVAILABLE' } })
         return json(res, 200, { clients: workbench.clients() })
       }
+      if (routePath === '/api/workbench/agent-graph' && method === 'GET') {
+        if (!agentSessions) return json(res, 503, { error: { code: 'AGENT_SESSIONS_UNAVAILABLE' } })
+        const search = new URL(req.url ?? '/', 'http://localhost').searchParams
+        const options = { ...(search.get('project') ? { project: search.get('project') } : {}) }
+        if (search.get('summary') === '1') return json(res, 200, agentSessions.summary(options))
+        return json(res, 200, agentSessions.graph(options))
+      }
       if (routePath.startsWith('/api/workbench/clients/') && method === 'POST') {
         if (!workbench) return json(res, 503, { error: { code: 'WORKBENCH_UNAVAILABLE' } })
         const body = await readJson(req)
@@ -257,7 +267,7 @@ export function createPluginStudio({
         if (!library) return json(res, 503, { error: { code: 'LIBRARY_UNAVAILABLE' } })
         const action = routePath.slice('/api/library/'.length)
         const actions = {
-          'profiles/save': 'saveProfile', 'profiles/apply': 'applyProfile', 'profiles/remove': 'removeProfile',
+          'profiles/save': 'saveProfile', 'profiles/preview': 'previewProfile', 'profiles/apply': 'applyProfile', 'profiles/remove': 'removeProfile',
           'resources/save': 'saveResource', 'resources/remove': 'removeResource',
         }
         if (!Object.hasOwn(actions, action)) return json(res, 404, { error: { code: 'LIBRARY_ACTION_NOT_FOUND' } })

@@ -38,8 +38,10 @@ import { ROUTE_LABELS, ROUTE_MAIN, ROUTE_REGION, createAccountChannelBridge } fr
 import {
   DATA_DIR_NAME, resolveDshHome, publicModelVisibility, validateModelVisibility,
   visibilityLaneOf, isModelHiddenByGroup, isModelHiddenByLane, isModelHiddenByAllowlist,
-  hiddenIdsFor, visibleIdsFor, updatePromptView, updatePromptPatch,
+  hiddenIdsFor, visibleIdsFor, updatePromptView, updatePromptPatch, recordGatewayUsage,
 } from './src/store.js'
+import { createGatewayLimiter } from './src/gateway-limits.js'
+import { normalizeChannelPreferences } from './src/channel-preferences.js'
 import { isEacEntry, isKiloEntry } from './src/catalog.js'
 import { STATE } from './src/probe.js'
 import { createEmbeddingsForward } from './src/embeddings-forward.js'
@@ -79,8 +81,12 @@ import { isSubscriptionEntry } from './src/subscription-adapter.js'
 import { createMagpieEngine, findAgentCli } from './src/magpie-engine.js'
 import { createExtensionRuntime } from './src/extensions.js'
 import { resolveProductionMode } from './src/plugin-platform/production-config.mjs'
+import { startNativeChannelSnapshot } from './src/plugin-platform/channel-snapshot.mjs'
+import { createQuotaCenter } from './src/quota-center.mjs'
+import { authenticateGatewayKey, createGatewayKey, gatewayKeyAllows, listGatewayKeys, revokeGatewayKey } from './src/gateway-keys.js'
 import { readTraeMaxContextPreference, resolveTraeMaxContextHome, withTraeMaxContextPreference } from './src/trae-max-context.mjs'
 import { createGateway as createLocalGateway } from './packages/local-hub/gateway.mjs'
+import { createMediaGateway } from './packages/local-hub/media/gateway.mjs'
 import { createPluginStudio } from './packages/local-hub/shared/plugin-studio.mjs'
 import { nativeMarketStatus, nativeMarketRow, isNativeMarketInstallation, installNativeMarketRow, uninstallNativeMarketRow, setNativeMarketEnabled } from './src/native-market.js'
 import {
@@ -164,7 +170,7 @@ export async function loadChannelPack({
 export const inject = ['llm']
 
 /** Where the plugin's own announcement copy lives; bump it to re-announce. */
-export const ANNOUNCEMENT_VERSION = '2026-10-17.3'
+export const ANNOUNCEMENT_VERSION = '2026-12-23.1'
 
 /**
  * Who owns the plugin's bytes — the distribution mode:
@@ -433,12 +439,16 @@ export function apply(ctx, config) {
       return generation === statusGeneration ? publishAccess(fallback) : eacAuthCache.data
     }
   }
+  const refreshEacModels = () => {
+    void modelRuntime.refreshSealedLane().catch(() => logger.warn?.('our-free-model: EAC listing refresh failed'))
+  }
   const eacLoginPoller = createEacLoginPoller({
     credentialOf: sealedCredentialOf, fetch: directFetch,
     readUser: readEacUser, writeUser: writeEacUser,
     onSaved: saved => {
       statusGeneration++
       publishAccess({ available: true, local: true, authorized: true, login: saved.login, avatar: saved.avatar, savedAt: saved.savedAt })
+      refreshEacModels()
     },
   })
   const eacAuth = {
@@ -481,6 +491,7 @@ export function apply(ctx, config) {
       const cleared = clearEacUser()
       statusGeneration++
       publishAccess({ available: credential !== null && credential.mode === 'worker', authorized: false, login: '', local: false })
+      if (cleared) refreshEacModels()
       return { ok: cleared }
     },
   }
@@ -716,6 +727,13 @@ export function apply(ctx, config) {
   })
   const managementCandidate = nativeCandidateReady?.then(candidate => withTraeMaxContextPreference(candidate, readNativeTraeMaxContext))
   managementCandidate?.catch(() => {})
+  const nativeChannelSnapshot = managementCandidate
+    ? startNativeChannelSnapshot(managementCandidate, { logger })
+    : undefined
+  const quotaCenter = createQuotaCenter({
+    stores, subscriptions, nativeCandidate: managementCandidate, logger,
+    usageReadModel: createUsageReadModel({ stats: stores.stats, catalog: () => modelRuntime.catalog }),
+  })
   nativeCandidateReady?.then(async candidate => {
     if (candidatePurpose !== 'product' || disposed) return
     let scan
@@ -774,7 +792,10 @@ export function apply(ctx, config) {
     },
     attributionUserAgent: 'deepseek-harness',
     resolveImage: imageResolver(ctx, logger),
-    sealedCredential: sealedCredentialOf,
+    sealedCredential: () => {
+      const lane = sealedCredentialOf()
+      return lane?.mode === 'worker' ? { ...lane, userToken: readEacUser()?.token ?? null } : lane
+    },
     onSealedUnavailable: () => logger.warn?.('our-free-model: the sealed lane is not available in this composition (no recognized host profile); its models stay hidden'),
     onTopology: () => emitTopology(),
   })
@@ -918,6 +939,7 @@ export function apply(ctx, config) {
       return
     }
     try {
+      const gatewayLimiter = createGatewayLimiter()
       forward = await startForwardServer({
         config: () => {
           const current = settings.get().forward ?? {}
@@ -925,6 +947,13 @@ export function apply(ctx, config) {
         },
         complete: (request, onChunk) => runForwarded(request, onChunk),
         modelRows: publicModelRows, media,
+        authenticate: key => gatewayPrincipal(key),
+        authorize: ({ principal, scope, model }) => gatewayKeyAllows(principal, { scope, model }),
+        gatewayAdmit: ({ principal, estimateTokens }) => gatewayLimiter.admit(principal, { estimateTokens }),
+        gatewaySettle: ({ principal, estimatedTokens, actualTokens }) => gatewayLimiter.settle(principal, { estimatedTokens, actualTokens }),
+        onGatewayUsage: event => {
+          try { recordGatewayUsage(stats, event.principal?.id, { tokens: event.tokens, estimatedTokens: event.estimatedTokens, status: event.status }) } catch { /* telemetry never blocks inference */ }
+        },
         // Read per request, not captured: the settings page can flip a switch
         // while the listener is up, and a captured snapshot would keep answering
         // a disabled optimization until the next restart.
@@ -953,6 +982,15 @@ export function apply(ctx, config) {
     settings.update({ forwardKey: minted })
     settings.flush()
     return minted
+  }
+
+  function gatewayKeyRecords() {
+    const value = settings.get().gatewayKeys
+    return Array.isArray(value) ? value : []
+  }
+
+  function gatewayPrincipal(key) {
+    try { return authenticateGatewayKey(gatewayKeyRecords(), key) } catch { return null }
   }
 
   /**
@@ -1504,9 +1542,10 @@ export function apply(ctx, config) {
     logger.warn?.(`our-free-model: ${surface} admission rejected status=${status} source=${source} reason=${reason}`)
   }
   const api = createApiRoutes({
-    settings, stats, availability, catalog: () => modelRuntime.catalog, state,
+    settings, stats, availability, catalog: () => modelRuntime.catalog, state, syncWatcher,
     refreshCatalog, refreshAvailability, syncForward, syncRelay, syncEgress, clearLaneBreaker, laneGate,
-    extensions, marketStatsClient, nativeCandidate: managementCandidate, studio: () => pluginStudio,
+    extensions, marketStatsClient, nativeCandidate: managementCandidate,
+    nativeChannels: () => nativeChannelSnapshot?.list() ?? [], studio: () => pluginStudio,
     bunAvailable,
     onVisibilityChanged: emitTopology,
     pool: fetchPoolSnapshot,
@@ -1519,7 +1558,7 @@ export function apply(ctx, config) {
       settings.update({ magpieEnabled: true })
       settings.flush()
     },
-    subscriptions,
+    subscriptions, quota: quotaCenter,
     onSubscriptionsChanged: syncAggregateCatalog,
     // The sealed credential names the lane's base (`…/eac/v1`); the perf route
     // derives the site root from it so the metrics endpoint is found without a
@@ -1647,7 +1686,7 @@ export function apply(ctx, config) {
         }
         const strategy = patch.strategy ?? 'fallback'
         if (!COMBO_STRATEGIES.includes(strategy)) throw httpError(400, 'invalid routing strategy')
-        const { entry, order } = previewCombo(normalizeCombos(settings.get().combos), patch.models, strategy, state())
+        const { entry, order } = previewCombo(normalizeCombos(settings.get().combos), patch.models, strategy, state(), patch.weights)
         return { capacity: entry ? publicCombo(entry) : null, order }
       },
       save: async patch => {
@@ -1679,13 +1718,17 @@ export function apply(ctx, config) {
         const names = new Set(previous.map(row => row.name.normalize('NFKC').trim().toLowerCase()))
         for (const row of rows) {
           if (row === null || typeof row !== 'object' || Array.isArray(row)
-            || Object.keys(row).some(key => !['id', 'name', 'models', 'strategy', 'stickyLimit', 'enabled'].includes(key))
+            || Object.keys(row).some(key => !['id', 'name', 'models', 'strategy', 'stickyLimit', 'weights', 'enabled'].includes(key))
             || typeof row.name !== 'string' || !row.name.trim() || row.name.length > 120 || /[\0\r\n]/.test(row.name)
             || !Array.isArray(row.models) || row.models.length === 0 || row.models.length > 100
             || row.models.some(id => typeof id !== 'string' || !id.trim() || id.length > 300 || id === row.id)
             || new Set(row.models).size !== row.models.length
             || row.strategy !== undefined && !COMBO_STRATEGIES.includes(row.strategy)
             || row.stickyLimit !== undefined && (!Number.isInteger(row.stickyLimit) || row.stickyLimit < 1 || row.stickyLimit > 100)
+            || row.weights !== undefined && (row.weights === null || typeof row.weights !== 'object' || Array.isArray(row.weights)
+              || Object.keys(row.weights).length > 100
+              || Object.entries(row.weights).some(([id, value]) => typeof id !== 'string' || id.length === 0 || id.length > 300
+                || !Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 1000))
             || row.enabled !== undefined && typeof row.enabled !== 'boolean'
             || row.id !== undefined && (typeof row.id !== 'string' || !/^combo:[a-z0-9][a-z0-9_-]{0,95}$/.test(row.id))) {
             throw httpError(400, '路由组配置无效')
@@ -1962,7 +2005,11 @@ export function apply(ctx, config) {
       pluginStudio = createPluginStudio({
         dataDir, logger, settings, runtime: modelRuntime, eac: eacModels,
         eacAccess: () => eacAuth.status(), gateway: localGateway,
-        onReady: hub => { media.audio = createAudioHttp({ service: hub.createAudioAdapter(eacModels) }) },
+        onReady: hub => {
+          media.audio = createAudioHttp({ service: hub.createAudioAdapter(eacModels) })
+          const mediaModule = hub.registry?.module?.('media')
+          if (mediaModule) media.images = createMediaGateway(mediaModule).images
+        },
         nativeCandidate: managementCandidate,
         eacAuth: { status: () => eacAuth.status() },
         usageStats: () => buildStats(stats.get(), modelRuntime.catalog),
@@ -2000,6 +2047,8 @@ export function apply(ctx, config) {
   ctx.effect(() => () => {
     startup.abort()
     nativeModels?.close()
+    nativeChannelSnapshot?.close()
+    quotaCenter.close()
     const nativeClosing = nativeCandidateReady?.then(candidate => candidate.close()).catch(() => {}).finally(() => candidateOptions?.then(options => options.close?.()).catch(() => {}))
     const extensionsClosing = Promise.resolve(nativeClosing).then(() => extensions.dispose())
     magpieModels.close()
@@ -2091,6 +2140,7 @@ export function apply(ctx, config) {
       if (disposed) return
       await syncChanRelay()
       if (disposed) return
+      modelRuntime.startSealedRefresh()
       // Every await here is a chance for teardown to have run underneath this
       // boot: a resumed refresh would force a probe round against stores it
       // disposed. The round is boot's only network step, so it is the one held
@@ -2147,7 +2197,7 @@ export function apply(ctx, config) {
       await watchEgress()
       // throttleListing: the periodic round may keep the cached roster when it
       // just refreshed — the upstream listing is read at most once per window.
-      await refreshCatalog({ probe: false, throttleListing: true })
+      await refreshCatalog({ probe: false, throttleListing: true, periodic: true })
     })().catch(error => logger.warn?.(`our-free-model: periodic refresh failed (${error?.message ?? error})`))
   }, () => positiveOr(settings.get().probeIntervalMinutes, 15, 1) * 60_000)
   // A failing egress watch means the network is down, which is worth one line —
@@ -2472,6 +2522,31 @@ export function createApiRoutes(deps) {
       }
       if (method === 'GET' && routePath === '/stats') {
         return send(200, buildStats(deps.stats.get(), deps.catalog()))
+      }
+      if (method === 'GET' && routePath === '/quota' && deps.quota) {
+        return send(200, await deps.quota.view())
+      }
+      if (method === 'POST' && routePath === '/quota/refresh' && deps.quota) {
+        const body = await readJson(req)
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        req.once('aborted', abort)
+        res.once('close', abort)
+        try {
+          await deps.quota.refresh({ signal: controller.signal,
+            includeSubscriptions: body?.includeSubscriptions !== false,
+            includeNative: body?.includeNative !== false,
+            includeLegacy: body?.includeLegacy !== false })
+          if (!controller.signal.aborted) return send(200, await deps.quota.view())
+          return
+        } finally {
+          req.removeListener('aborted', abort)
+          res.removeListener('close', abort)
+        }
+      }
+      if (method === 'POST' && routePath === '/quota/settings' && deps.quota) {
+        deps.quota.setSettings(await readJson(req))
+        return send(200, await deps.quota.view())
       }
       // Per-model performance figures for the roster's cards. The site's own
       // metrics endpoint is public but sends no CORS headers, so the page
@@ -2832,6 +2907,7 @@ export function createApiRoutes(deps) {
           deps.settings.value = current
           return send(500, { error: 'could not persist settings' })
         }
+        if (next.autoReloadWatch !== current.autoReloadWatch) deps.syncWatcher?.()
         if (next.updateCheckHours !== current.updateCheckHours) deps.update?.reschedule?.()
         if (Object.keys(visibility).length > 0) deps.onVisibilityChanged?.()
         await deps.syncForward()
@@ -3062,6 +3138,58 @@ export function createApiRoutes(deps) {
       }
       if (method === 'GET' && routePath === '/forward/key') {
         return send(200, { key: deps.settings.get().forwardKey ?? '' })
+      }
+      if (method === 'GET' && routePath === '/gateway/keys') {
+        try {
+          const usage = deps.stats?.get?.().gatewayKeys ?? {}
+          return send(200, { keys: listGatewayKeys(deps.settings.get().gatewayKeys ?? []).map(key => ({
+            ...key, ...(usage[key.id] && typeof usage[key.id] === 'object' ? { usage: usage[key.id] } : {}),
+          })) })
+        }
+        catch { return send(500, { error: 'Stored gateway keys are invalid', code: 'INVALID_GATEWAY_KEY_STORE' }) }
+      }
+      if (method === 'GET' && routePath === '/channels/preferences') {
+        return send(200, { preferences: normalizeChannelPreferences(deps.settings.get().channelPreferences) })
+      }
+      if (method === 'POST' && routePath === '/channels/preferences') {
+        const body = await readJson(req)
+        const preferences = normalizeChannelPreferences(body)
+        deps.settings.update({ channelPreferences: preferences })
+        deps.settings.flush()
+        if (deps.settings.writeFailed) return send(500, { error: 'could not persist channel preferences' })
+        return send(200, { preferences })
+      }
+      if (method === 'POST' && routePath === '/gateway/keys') {
+        const body = await readJson(req)
+        const previous = deps.settings.get().gatewayKeys ?? []
+        try {
+          const created = createGatewayKey(previous, body)
+          deps.settings.update({ gatewayKeys: created.records })
+          deps.settings.flush()
+          if (deps.settings.writeFailed) {
+            deps.settings.update({ gatewayKeys: previous })
+            return send(500, { error: 'could not persist the gateway key', code: 'GATEWAY_KEY_PERSIST_FAILED' })
+          }
+          return send(200, { key: created.key, metadata: created.metadata, keys: listGatewayKeys(created.records) })
+        } catch (error) {
+          return send(400, { error: String(error?.message ?? error), code: error?.code ?? 'INVALID_GATEWAY_KEY' })
+        }
+      }
+      if (method === 'POST' && routePath === '/gateway/keys/revoke') {
+        const body = await readJson(req)
+        const previous = deps.settings.get().gatewayKeys ?? []
+        try {
+          const records = revokeGatewayKey(previous, body?.id)
+          deps.settings.update({ gatewayKeys: records })
+          deps.settings.flush()
+          if (deps.settings.writeFailed) {
+            deps.settings.update({ gatewayKeys: previous })
+            return send(500, { error: 'could not persist the gateway key revocation', code: 'GATEWAY_KEY_PERSIST_FAILED' })
+          }
+          return send(200, { keys: listGatewayKeys(records) })
+        } catch (error) {
+          return send(error?.code === 'NOT_FOUND' ? 404 : 400, { error: String(error?.message ?? error), code: error?.code ?? 'INVALID_GATEWAY_KEY' })
+        }
       }
       if (method === 'POST' && routePath === '/forward/rotate') {
         return send(200, { key: deps.rotateKey() })
@@ -3421,6 +3549,7 @@ function publicSettings(settings, forwardInfo, egressInfo) {
       models: combo.models,
       strategy: combo.strategy,
       stickyLimit: combo.stickyLimit,
+      ...(combo.weights && Object.keys(combo.weights).length ? { weights: combo.weights } : {}),
       enabled: combo.enabled,
     })),
     forward: {
@@ -3552,6 +3681,7 @@ function buildSummary(deps) {
     // Whether the absorbed free-channel pack is live on this host, and its
     // failure reason when it is not (see the mount in `apply`).
     channels: deps.channels?.() ?? { state: 'unknown', error: '' },
+    nativeChannels: deps.nativeChannels?.() ?? [],
     extensions: deps.extensions !== undefined ? { installed: deps.extensions.listInstalled().filter(record => record.builtin !== true) } : null,
     update: { available: update.available, latest: update.latest, current: update.current, checkedAt: update.checkedAt, applying: update.applying, managed: update.managed === true },
   }

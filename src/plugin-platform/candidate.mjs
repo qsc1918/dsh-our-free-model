@@ -205,6 +205,12 @@ export async function openCandidateHost({ directory, options, extensions, ready,
   if (!['mechanism-fixtures', 'product'].includes(options?.purpose) || !extensions?.native) throw platformError('NATIVE_CANDIDATE_NOT_READY')
   await ready
   const runtime = extensions.native, providers = new Map(), lifecycle = createCandidateLifecycle({ drainTimeoutMs: options.drainTimeoutMs })
+  const packageBindings = new Map()
+  let hookPackageIds = []
+  const hookPackagesOf = installed => installed
+    .filter(item => item.enabled && options.permissionGrants?.[item.manifest.id]?.includes('hooks') &&
+      packageBindings.get(item.manifest.id)?.artifactDigest === item.artifactDigest)
+    .map(item => item.manifest.id)
   let authority, transport, providerState, agentServices, operationServices, packageServices
   try {
   providerState = await openProviderState({ directory: path.join(directory, 'native-provider-state') })
@@ -214,7 +220,9 @@ export async function openCandidateHost({ directory, options, extensions, ready,
       onChanged: async snapshot => {
         await authority?.reconcilePackagePurges(snapshot.credentialEpochs ?? {})
         await providerState?.reconcilePackagePurges(snapshot.credentialEpochs ?? {})
-        transport?.replaceAllowedOrigins([...new Set(runtime.listInstalled().filter(item => item.enabled).flatMap(item => item.manifest.permissions.network))].filter(origin => /^https?:/.test(origin)))
+        const installed = runtime.listInstalled()
+        hookPackageIds = hookPackagesOf(installed)
+        transport?.replaceAllowedOrigins([...new Set(installed.filter(item => item.enabled).flatMap(item => item.manifest.permissions.network))].filter(origin => /^https?:/.test(origin)))
       },
       initializePackage: async (packageId, artifactDigest) => {
         const result = await options.initialize?.({ packageIds: [packageId], artifactDigest, isPackageEnabled: id => id === packageId && runtime.describe(id).enabled })
@@ -247,15 +255,16 @@ export async function openCandidateHost({ directory, options, extensions, ready,
   }
   // WebSocket origins belong to their dedicated private port, not the HTTP
   // transport's origin set. A valid WSS contribution must not break startup.
-  const origins = [...new Set(runtime.listInstalled().flatMap(item => [...item.manifest.permissions.network, ...grantedOrigins(item.manifest.id)]))].filter(origin => /^https?:/.test(origin))
+  const initialPackages = runtime.listInstalled()
+  const origins = [...new Set(initialPackages.flatMap(item => [...item.manifest.permissions.network, ...grantedOrigins(item.manifest.id)]))].filter(origin => /^https?:/.test(origin))
   const authBindings = new Map((options.trustedProviders ?? []).map(item => [JSON.stringify([item.packageId, item.providerId]), item.artifactDigest]))
   if (authBindings.size !== (options.trustedProviders ?? []).length) throw platformError('CANDIDATE_ADAPTER_IDENTITY_MISMATCH')
-  const packageBindings = new Map()
   for (const registration of options.trustedPackages ?? []) {
     const installed = runtime.describe(registration.packageId)
     if (packageBindings.has(registration.packageId) || !registration.artifactDigest || installed.artifactDigest !== registration.artifactDigest) throw platformError('CANDIDATE_ADAPTER_IDENTITY_MISMATCH')
     packageBindings.set(registration.packageId, registration)
   }
+  hookPackageIds = hookPackagesOf(initialPackages)
     const signers = { ...(options.signers ?? {}) }, scopedSignerIds = new Map()
     for (const registration of options.trustedProviders ?? []) {
       const local = new Map(), identity = JSON.stringify([registration.packageId, registration.providerId])
@@ -297,7 +306,7 @@ export async function openCandidateHost({ directory, options, extensions, ready,
     // Package initialization may restore private encrypted state and derive its
     // request profiles. Bind the existing authority before doing either.
     await options.initialize?.({ isPackageEnabled: packageId => runtime.describe(packageId).enabled })
-    const bindings = new Map(), registrations = new Map()
+    const bindings = new Map(), registrations = new Map(), authRegistrations = new Set()
     for (const registration of options.trustedProviders ?? []) {
       const { packageId, providerId, artifactDigest, adapter, credentialBindings, callbackUris, requirements, requestProfiles, services } = registration
       const installed = runtime.describe(packageId), provider = providers.get(JSON.stringify([packageId, providerId]))
@@ -307,6 +316,7 @@ export async function openCandidateHost({ directory, options, extensions, ready,
       if (!(installed.manifest.kind === 'tool' && adapter == null && provider.descriptor.authMethods.length === 0)) {
         requireAdmission(installed.manifest, 'authenticate', identityPolicy)
         authority.registerProvider({ packageId, providerId, methods: provider.descriptor.authMethods, adapter, callbackUris, requirements })
+        authRegistrations.add(JSON.stringify([packageId, providerId]))
       }
       bindings.set(JSON.stringify([packageId, providerId]), structuredClone(credentialBindings ?? []))
       registrations.set(JSON.stringify([packageId, providerId]), { ...registration, requestProfiles: requestProfiles ? structuredClone(requestProfiles) : undefined, signerIds: Object.fromEntries(scopedSignerIds.get(JSON.stringify([packageId, providerId])) ?? []), services })
@@ -536,7 +546,14 @@ export async function openCandidateHost({ directory, options, extensions, ready,
           const accounts = authority.accounts.list(scope)
           const snapshot = { ...scope, packageVersion: item.manifest.version, state: !item.enabled ? 'disabled' : accounts.some(row => row.enabled && row.state === 'ready') ? 'ready' : 'pending', accounts, models: [], usage: [], actions: structuredClone(descriptor.actions ?? []), dependencies: structuredClone(item.manifest.runtimeDependencies ?? []), source: structuredClone(descriptor.evidence ?? { version: item.manifest.version, source: 'OFM installed artifact', verifiedAt: null, evidenceRef: null }) }
           assertContract('ChannelSnapshot', snapshot)
-          channels.push({ ...snapshot, name: descriptor.name, authMethods: registrations.has(JSON.stringify([scope.packageId, scope.providerId])) ? authority.auth.methods(scope) : [] })
+          // A package can contribute a provider with no sign-in flow (for example
+          // an account-free tool). Only providers actually registered with the
+          // auth authority can describe methods; asking for the others would
+          // fail the whole channel list with AUTH_PROVIDER_UNKNOWN.
+          // `kind` and `name` are directory decorations the console needs, not
+          // part of the strict ChannelSnapshot contract: keep them outside the
+          // asserted snapshot so additionalProperties stays enforced.
+          channels.push({ ...snapshot, ...(typeof item.manifest.kind === 'string' ? { kind: item.manifest.kind } : {}), name: descriptor.name, authMethods: authRegistrations.has(JSON.stringify([scope.packageId, scope.providerId])) ? authority.auth.methods(scope) : [] })
         }
         return { channels }
       }
@@ -633,9 +650,8 @@ export async function openCandidateHost({ directory, options, extensions, ready,
       return result
     }
     const applyHooks = (event, context = {}) => lifecycle.read(async () => {
-      const packageIds = [...packageBindings.keys()].filter(id => runtime.describe(id).enabled && (options.permissionGrants?.[id] ?? []).includes('hooks'))
-      if (!packageIds.length) return { event, cancelled: false, outcomes: [] }
-      return agentServices.hooks.dispatch(event, { scope: { packageIds, permissions: ['hooks'] }, signal: context.signal, hostContext: { ...context, hostDerived: true } })
+      if (!hookPackageIds.length) return { event, cancelled: false, outcomes: [] }
+      return agentServices.hooks.dispatch(event, { scope: { packageIds: hookPackageIds, permissions: ['hooks'] }, signal: context.signal, hostContext: { ...context, hostDerived: true } })
     })
     // Live provider scopes. The product host installs through the store, so the
     // provider set changes while the process is up; a caller that captured it at

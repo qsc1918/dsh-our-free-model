@@ -34,7 +34,7 @@ if (!['all', 'contributor', 'release'].includes(options.mode)) {
   process.exit(1)
 }
 const { mode, only } = options
-const releaseSuites = new Set(['manifest', 'legacy-payload', 'release', 'catalog', 'legacy-upgrade', 'engine-payload', 'desktop', 'client-determinism'])
+const releaseSuites = new Set(['manifest', 'legacy-payload', 'release', 'catalog', 'legacy-upgrade', 'engine-payload', 'desktop', 'client-determinism', 'native-bundle-upgrade'])
 const contributorExcluded = new Set(['manifest', 'release', 'client-determinism'])
 
 const suites = [
@@ -171,6 +171,9 @@ const suites = [
   ...['engines-module', 'storage-jobs', 'transports', 'workflows'].map(name => [`local-hub-media-${name}`, `../packages/local-hub/media/tests/${name}.test.mjs`, []]),
   ...['core', 'providers', 'runtime', 'stream', 'templates'].map(name => [`local-hub-voice-${name}`, `../packages/local-hub/voice/tests/${name}.test.mjs`, []]),
   ['local-hub-agents', '../packages/local-hub/agents/tests/run.mjs', []],
+  ['local-hub-library-install', '../packages/local-hub/agents/tests/library-install.test.mjs', []],
+  ['local-hub-binding-scope', '../packages/local-hub/mcp/tests/binding-scope.test.mjs', []],
+  ['standalone-library-agent-bindings', '../packages/standalone/tests/library-agent-bindings.test.mjs', []],
   ['magpie-posix-launcher', '../src/magpie/tests/launcher-posix.test.mjs', []],
   ['magpie-windows-launcher', '../src/magpie/tests/launcher.test.mjs', [], 420_000, { noChildPreload: true }],
   ['workbench', 'workbench-test.mjs', []],
@@ -187,6 +190,7 @@ const suites = [
   ['channel-pack-loader', 'channel-pack-loader-test.mjs', []],
   ['channel-pack-gate', 'channel-pack-gate-test.mjs', []],
   ['channel-pack-response-body', 'channel-pack-response-body-test.mjs', []],
+  ['llm-register-compat', 'llm-register-compat-test.mjs', []],
   // 账单归因键：宿主经 pi-ai 把会话 id 放在 HTTP 头里，网关补进 body 后 TRAE
   // 才能回查缓存命中。两个脚本各自覆盖半边，必须分别跑。
   ['session-header', 'session-header-test.mjs', []],
@@ -199,6 +203,13 @@ const suites = [
   ['channel-cline-community-catalog', 'cline-community-catalog-test.mjs', []],
   ['channel-trae-community-exchange', 'trae-community-exchange-test.mjs', []],
   ['channel-trae-cline-renewal', 'trae-cline-renewal-isolated-test.mjs', []],
+  // TRAE 「测试」/「重测」探针必须带自己的目录，否则回退 SOLO 端点吃 4011。
+  ['channel-trae-probe-catalog', 'trae-probe-catalog-test.mjs', []],
+  // agent-v3 任务传输（DSH_TRAE_AGENT_V3=1）：可选通道，默认关闭。
+  ['channel-trae-agent-v3', 'trae-agent-v3-test.mjs', []],
+  // remote chat-session 传输（DSH_TRAE_REMOTE_SESSION=1）：可选通道，默认关闭。
+  ['channel-trae-remote-session', 'trae-remote-session-test.mjs', []],
+  ['channel-trae-remote-adapter', 'trae-remote-session-adapter-test.mjs', []],
   ['channel-trae-cline-sessions', 'trae-cline-session-race-test.mjs', []],
   ['channel-loomy-raccoon', 'loomy-raccoon-connectivity-test.mjs', []],
   ['channel-gemini', 'gemini-connectivity-isolated-test.mjs', ['--commit-race']],
@@ -212,7 +223,7 @@ const suites = [
   // 后者是静默失败的高风险面：被丢弃的一条 usage 会让该轮 token 全部不可用。
   ['trae-billing', 'trae-billing-test.mjs', []],
   ['channel-queue-admission', 'channel-queue-admission-test.mjs', []],
-  // 「限流打散」两个可选开关（请求前延迟、多账号轮转）。也由 `channel-source`
+  // 「限流打散」三个可选开关（请求前延迟、多账号轮转、仅用主账号）。也由 `channel-source`
   // 通过 `channel-pack-test.mjs` 的 source 回归间接触发；登记为独立套件便于
   // 用 `--only rate-limit-spread` 直接定位。
   ['rate-limit-spread', 'rate-limit-spread-test.mjs', []],
@@ -240,6 +251,7 @@ const suites = [
   ['client-async-locale-ui', 'client-async-locale-ui-test.mjs', []],
   ['client-market-page', 'client-market-page-test.mjs', []],
   ['plugin-nav-layout-ui', 'plugin-nav-layout-ui-test.mjs', []],
+  ['nav-dock-scroll', 'nav-dock-scroll-test.mjs', []],
   ['gemini-manual-callback', 'gemini-manual-callback-test.mjs', []],
   ['gemini-manual-rpc', 'gemini-manual-rpc-test.mjs', []],
   ['open-external', 'open-external-test.mjs', []],
@@ -259,6 +271,7 @@ const suites = [
   ['standalone-lan', 'standalone-lan-test.mjs', []],
   ['standalone-health', 'standalone-health-test.mjs', []],
   ['standalone-frontend', 'standalone-frontend-test.mjs', []],
+  ['frontend-motion', 'frontend-motion-test.mjs', []],
   ['standalone-workflows', 'standalone-workflows-test.mjs', []],
   ['standalone-format', 'standalone-format-test.mjs', []],
   ['standalone-visibility-ui', 'standalone-visibility-ui-test.mjs', []],
@@ -312,6 +325,16 @@ const suites = [
   ['native-admission', '../src/plugin-platform/tests/admission.test.mjs', []],
   ['native-extensions-integration', '../src/plugin-platform/tests/extensions-integration.test.mjs', []],
   ['native-product-models', '../src/plugin-platform/tests/product-models.test.mjs', []],
+  ['native-product-models-failover', '../src/plugin-platform/tests/product-models-failover.test.mjs', []],
+  ['native-bundle-upgrade', 'native-bundle-upgrade-test.mjs', [], 240_000],
+  ['native-channel-snapshot', '../src/plugin-platform/tests/channel-snapshot.test.mjs', []],
+  ['native-channel-preferences', '../src/plugin-platform/tests/channel-preferences.test.mjs', []],
+  ['native-quota-center', '../src/plugin-platform/tests/quota-center.test.mjs', []],
+  ['account-selector', 'account-selector-test.mjs', []],
+  ['gateway-image', 'gateway-image-test.mjs', []],
+  ['gateway-keys', 'gateway-keys-test.mjs', []],
+  ['gateway-key-forward', 'gateway-key-forward-test.mjs', []],
+  ['gateway-limits', 'gateway-limits-test.mjs', []],
   ['native-safe-remove', '../src/plugin-platform/tests/safe-remove.test.mjs', []],
   ['native-production-auth', '../src/plugin-platform/tests/production-auth.test.mjs', []],
   ['native-usage-read-model', '../src/plugin-platform/tests/usage-read-model.test.mjs', []],

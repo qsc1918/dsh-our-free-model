@@ -332,6 +332,7 @@ export async function verifyTraeRateLimitCooldowns(TraeAdapter) {
   await verifyTraeHostTerminals()
   await verifyTraeCredentialRefreshPath(TraeAdapter)
   await verifyTraeRawChat(TraeAdapter)
+  await verifyTraeRawChannelPrefix(TraeAdapter)
   await verifyTraeReasoningOnlyOutcome(TraeAdapter)
   await verifyTraeStagedReasoning(TraeAdapter)
   await verifyTraeMixedFailureRotation(TraeAdapter)
@@ -1379,6 +1380,7 @@ async function verifyTraeCredentialRefreshPath(TraeAdapter) {
     [403, { code: '1001' }, 'Identity', 60],
     [200, { code: 1001 }, 'Identity', 60],
     [200, { code: 9095 }, 'BusinessError', 300],
+    [444, { message: '' }, 'EdgeBlocked', 300],
   ]) {
     let calls = 0
     const outcome = await claimTraeDailyCheckin(credential, {}, async () => {
@@ -1388,6 +1390,18 @@ async function verifyTraeCredentialRefreshPath(TraeAdapter) {
     assert.deepEqual([outcome.kind, outcome.errorType, outcome.cooldownSecs, calls],
       ['failed', errorType, cooldown, 1], 'no claim credit or follow-up request on failure')
     if (body.code) assert.equal(outcome.code, Number(body.code))
+  }
+  {
+    let calls = 0
+    const outcome = await claimTraeDailyCheckin(credential, {}, async () => {
+      calls += 1
+      return new Response('', { status: 444 })
+    })
+    assert.deepEqual([outcome.kind, outcome.errorType, outcome.cooldownSecs, calls],
+      ['failed', 'EdgeBlocked', 300, 1], '#1458 HTTP 444 is an edge rejection, not a login failure, and is never retried')
+    assert.match(outcome.message, /上游边缘节点拒绝/)
+    assert.match(outcome.message, /不是登录失效/)
+    assert.match(outcome.message, /HTTP 444/)
   }
   for (const status of [401, 429]) {
     let calls = 0
@@ -1820,6 +1834,9 @@ async function verifyTraeHostTerminals() {
       assert.deepEqual(result.chunks.filter(row => row.type === 'usage').map(row => row.usage.outputTokens), [234])
     }
     const used = traeSse('token_usage', { prompt_tokens: 60, completion_tokens: 47 })
+    const resumed = await run(text + used + length, { direct })
+    assert.deepEqual(resumed.calls.map(body => body.max_tokens), [32_000, 8192])
+    assert.equal(resumed.end.kind, 'stop')
     for (const tail of [traeSse('error', { isQueued: true, retryAfterSeconds: 0 }), traeSse('done', { finish_reason: 'stop' }),
       traeSse('token_usage', {}) + limit]) {
       const billed = await run(used + tail, { direct })
@@ -1920,7 +1937,7 @@ async function verifyTraeHostTerminals() {
     assert.equal(recovered.samples[0].failure.code, 'OUTPUT_LIMIT')
   }
   for (const [body, settings] of [[spent + length, { maxTokens: 16_000 }], [spent + length, { maxMode: false }],
-    [spent + length, { disabled: true }], [thought + length], [spent + text + length], [spent + tool + length],
+    [spent + length, { disabled: true }], [thought + length], [text + length], [spent + text + length], [spent + tool + length],
     [spent + 'event: done\ndata: {'], [spent + traeSse('error', null)]]) {
     const result = await run(body, settings)
     assert.equal(result.calls.length, 1, 'no checkpoint replay for unsafe or exhausted turns')
@@ -1931,7 +1948,61 @@ async function verifyTraeHostTerminals() {
   console.log('ok TRAE 1214: real bridge distinguishes error frames, missing done, length and zero events')
 }
 
+/**
+ * #1426：非 solo_ 专用 function（code_review_summary 等）即使带 __dev 明细，
+ * 也不能走 RAW 端点 —— RAW 不回缓存计数，glm-4.7 三账号 cacheRead 恒 0。
+ * 通道选择与 model_name/config_source 请求体改写必须同源。
+ */
+async function verifyTraeRawChannelPrefix(TraeAdapter) {
+  const { TRAE } = await import('../vendor/channel-pack/src/trae-product.ts')
+  const { parseTraeBatchModelList } = await import('../vendor/channel-pack/src/trae.ts')
+  const id = 'glm-4.7'
+  const dev = { model_name: id + '__dev', max_tokens: 16_000 }
+  const stop = traeSse('done', { finish_reason: 'stop' })
+  const answer = traeSse('output', { response: 'answer' })
+  const run = async (functionName) => {
+    const models = parseTraeBatchModelList({ function_configs: [{ function: functionName, config_info_list: [{
+      config_name: id, config_switch: true, usage: 'chat_completion',
+      context_window_tokens: { dev: 200_000 },
+      display_config: { display_name: id, is_custom_model: false, max_mode: false },
+      ModelDetailList: [dev],
+    }] }] })
+    const calls = []
+    const adapter = new TraeAdapter({
+      credentialRef: 'FIXTURE', product: { ...TRAE, maxMode: false, maxModeModels: ['*'] },
+      resolveCredential: async () => credential, refresh: async () => assert.fail('unexpected refresh'),
+      fetchRemoteModels: async () => models,
+      fetchImpl: async (url, init) => {
+        calls.push({ path: new URL(url).pathname, headers: new Headers(init.headers), body: JSON.parse(init.body) })
+        return new Response(answer + stop, { headers: { 'content-type': 'text/event-stream' } })
+      },
+    })
+    await adapter.resolveModel('trae', id)
+    const chunks = []
+    for await (const chunk of adapter.stream({ ...options, model: id })) chunks.push(chunk)
+    assert.equal(calls.length, 1)
+    return calls[0]
+  }
+  // IDE 原生通道（chat_v3）+ __dev 明细 → RAW（既有行为，#1357/#1400）
+  const ide = await run('chat_v3')
+  assert.equal(ide.path, '/api/ide/v2/llm_raw_chat', 'IDE function keeps the RAW route')
+  assert.equal(ide.body.model_name, dev.model_name)
+  assert.equal(ide.body.config_source, 1)
+  // SOLO 工具 function（#1426 的 code_review_summary，无 solo_ 前缀）即使带
+  // __dev 明细也走 SOLO，且请求体不被 RAW 化 —— 这是 3.2.6 回归：旧判据
+  // `rawModel ? channel` 把它推到零缓存的 RAW 端点。solo_* 对话通道与
+  // chat_v3 等 IDE 原生通道保留 RAW（#1357/#1400 钉住的既有行为）。
+  const summary = await run('code_review_summary')
+  assert.equal(summary.path, '/api/agent/v3/llm_utils_chat', 'code_review_summary stays on the SOLO endpoint')
+  assert.equal(summary.headers.has('x-ide-function'), false, 'no RAW headers on the SOLO path')
+  assert.equal(summary.body.model_name, undefined, 'SOLO body must not carry the __dev raw model name')
+  assert.equal(summary.body.config_source, undefined)
+  assert.equal(summary.body.function, 'code_review_summary')
+  console.log('ok  #1426: non-IDE SOLO functions (code_review_summary) stay on llm_utils_chat; RAW only for solo_*/IDE channels')
+}
+
 async function verifyTraeRawChat(TraeAdapter) {
+  const { traeConversationId } = await import('../vendor/channel-pack/src/trae-adapter.ts')
   const { TRAE } = await import('../vendor/channel-pack/src/trae-product.ts')
   const { parseTraeBatchModelList } = await import('../vendor/channel-pack/src/trae.ts')
   const id = 'deepseek-v4.1-flash-1214'
@@ -1965,16 +2036,17 @@ async function verifyTraeRawChat(TraeAdapter) {
     assert.equal(body.config_name, id)
     assert.equal(body.max_tokens + body.prompt_max_tokens, body.context_window_size)
     assert.equal(body.context_window_size, maxMode ? 1_000_000 : 200_000)
-    assert.equal(body.session_id, sessionId)
+    const expectedSessionId = sessionId ? traeConversationId(credential, sessionId) : undefined
+    assert.equal(body.session_id, expectedSessionId)
     if (body.model_name) {
       assert.equal(path, '/api/ide/v2/llm_raw_chat')
       assert.equal(body.config_source, 1)
-      assert.equal(body.conversation_id, sessionId)
+      assert.equal(body.conversation_id, expectedSessionId)
       assert.equal(body.function, 'chat_v3')
       assert.equal(headers.get('x-app-function'), body.function)
       assert.equal(headers.get('x-ide-function'), body.function)
-      assert.equal(headers.get('x-ide-version'), '3.4.28')
-      assert.equal(headers.get('x-ide-version-code'), '20261130')
+      assert.equal(headers.get('x-ide-version'), TRAE.ideVersion)
+      assert.equal(headers.get('x-ide-version-code'), TRAE.ideVersionCode)
       assert.equal(headers.get('x-device-brand'), TRAE.deviceBrand)
     } else {
       assert.equal(path, '/api/agent/v3/llm_utils_chat')
@@ -1996,10 +2068,21 @@ async function verifyTraeRawChat(TraeAdapter) {
     assert.equal(large.chunks.find(row => row.type === 'usage').usage.outputTokens, 59_539)
     assert.equal(large.chunks.find(row => row.type === 'text-delta').text, 'answer')
     assert.equal(large.chunks.at(-1).reason.kind, 'stop')
+    const answerLimit = await run({ maxTokens: 131_072, stream: answer + traeSse('done', { finish_reason: 'length' }) })
+    assert.equal(answerLimit.chunks.at(-1).reason.kind, 'max-tokens')
+    assert.equal(answerLimit.chunks.at(-1).traeRequestBudget, answerLimit.body.max_tokens, '1214 length reports the capped wire budget')
+    const answerEof = await run({ stream: answer })
+    assert.equal(answerEof.chunks.at(-1).reason.kind, 'max-tokens')
+    assert.equal(answerEof.chunks.at(-1).traeRequestBudget, undefined, 'an EOF cut never claims a known token budget')
     const pascal = [dev, max].map(d => ({ ModelName: ' ' + d.model_name + ' ', MaxTokens: String(d.max_tokens) }))
     const alternate = await run({ details: pascal, sessionId: 'fixture-chat' })
     assert.equal(alternate.body.model_name, max.model_name)
     assert.equal(alternate.body.max_tokens, 64_000)
+    // #1400：DSH 的 session-<uuid> 必须派生成账号绑定的标准 UUID。
+    assert.equal(alternate.body.session_id, traeConversationId(credential, 'fixture-chat'))
+    assert.match(alternate.body.session_id, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    assert.notEqual(traeConversationId({ uid: 'other-fixture' }, 'fixture-chat'), alternate.body.session_id)
+    assert.equal(traeConversationId(credential, 'fixture-chat'), alternate.body.conversation_id)
     const normal = await run({ details: [max, dev], maxMode: false, maxTokens: 64_000 })
     assert.equal(normal.body.model_name, dev.model_name)
     assert.equal(normal.body.max_tokens, 16_000)

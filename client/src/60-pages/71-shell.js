@@ -108,17 +108,21 @@
       const refresh = () => runCatalog('/refresh')
       const reprobe = () => runCatalog('/reprobe')
 
+      const nativeAccountChannels = (data.nativeChannels ?? []).filter(row => row.kind !== 'tool')
       const tabs = [
         ['free', t('nav.tab.free'), freePoolView(data).total],
         ['guide', t('guide.title'), null],
         ['studio', t('mdl.discovery.studio'), null],
         ['eac', t('nav.tab.eac'), data.catalog.filter(m => m.channel === 'eac').length],
-        ['channels', t('nav.tab.channels'), CHANNEL_PROVIDERS.length],
+        ['channels', t('nav.tab.channels'), CHANNEL_PROVIDERS.length + nativeAccountChannels.length],
         ['aggregate', t('nav.tab.aggregate'), data.catalog.filter(m => m.channel === 'aggregate').length],
         ['workspace', t('nav.tab.workspace'), data.catalog.filter(m => m.channel === 'subscription').length],
+        ['agents', t('nav.tab.agents'), null],
+        ['profiles', t('nav.tab.profiles'), null],
         ['extensions', t('nav.tab.extensions'), (data.extensions?.installed ?? []).length],
         ['saver', t('nav.tab.saver'), null],
         ['routing', t('nav.tab.routing'), data.catalog.filter(m => m.channel === 'combo').length],
+        ['quota', t('nav.tab.quota'), null],
         ['ledger', t('nav.tab.ledger'), null],
         ['logs', t('nav.tab.logs'), null],
         ['gateway', t('nav.tab.gateway'), null],
@@ -132,9 +136,12 @@
          feedback switch never leaves an empty heading behind. */
       const tabGroups = [
         ['models', t('nav.group.models'), ['free', 'guide', 'studio', 'eac', 'workspace']],
-        ['channels', t('nav.group.channels'), ['channels', 'aggregate', 'extensions']],
-        ['tuning', t('nav.group.tuning'), ['saver', 'routing']],
-        ['ops', t('nav.group.ops'), ['ledger', 'logs', 'gateway', 'upgrade']],
+        ['channels', t('nav.group.channels'), ['channels', 'aggregate']],
+        ['quota', t('nav.group.quota'), ['quota', 'ledger']],
+        ['agent', t('nav.group.agent'), ['agents', 'profiles']],
+        ['tuning', t('nav.group.tuning'), ['saver', 'routing', 'gateway']],
+        ['extensions', t('nav.group.extensions'), ['extensions']],
+        ['ops', t('nav.group.ops'), ['logs', 'upgrade']],
         ['about', t('nav.group.about'), ['picks', 'feedback']],
       ]
       const tabCount = Object.fromEntries(tabs.map(([id, , num]) => [id, num]))
@@ -153,6 +160,56 @@
       const groupOf = id => groups.find(entry => entry.items.includes(id)) ?? groups[0]
       const [groupId, setGroupId] = useState(() => groupOf(tab).gid)
       const [dockOpen, setDockOpen] = useState(false)
+      /* `data-scroll-hidden` drives the collapsed 12px transparent strip; keep
+         the nav non-sticky when scrolled away from the top unless hover/focus/dock
+         explicitly brings it back. */
+      const [scrollHidden, setScrollHidden] = useState(false)
+      const navPointerInside = useRef(false)
+      const navFocusWithin = useRef(false)
+      const scrollHiddenRef = useRef(false)
+      const dockOpenRef = useRef(dockOpen)
+      dockOpenRef.current = dockOpen
+      const lastScrollTop = useRef(0)
+      const collapseTimer = useRef(null)
+      const applyScrollHidden = next => {
+        scrollHiddenRef.current = next
+        setScrollHidden(current => (current === next ? current : next))
+      }
+      const cancelScrollCollapse = () => {
+        if (collapseTimer.current) { clearTimeout(collapseTimer.current); collapseTimer.current = null }
+      }
+      const scheduleScrollCollapse = () => {
+        cancelScrollCollapse()
+        collapseTimer.current = setTimeout(() => {
+          collapseTimer.current = null
+          if (!dockOpenRef.current && !navPointerInside.current && !navFocusWithin.current && lastScrollTop.current > 64) {
+            applyScrollHidden(true)
+          }
+        }, 180)
+      }
+      const revealNavForHover = () => {
+        navPointerInside.current = true
+        cancelDockClose()
+        cancelScrollCollapse()
+        if (scrollHiddenRef.current) applyScrollHidden(false)
+      }
+      const leaveNavHover = () => {
+        navPointerInside.current = false
+        scheduleDockClose()
+        if (!navFocusWithin.current) scheduleScrollCollapse()
+      }
+      const revealNavForFocus = () => {
+        navFocusWithin.current = true
+        cancelDockClose()
+        cancelScrollCollapse()
+        if (scrollHiddenRef.current) applyScrollHidden(false)
+      }
+      const leaveNavFocus = event => {
+        if (event?.relatedTarget && navRef.current?.contains?.(event.relatedTarget)) return
+        navFocusWithin.current = false
+        scheduleDockClose()
+        if (!navPointerInside.current) scheduleScrollCollapse()
+      }
       const [cmdOpen, setCmdOpen] = useState(false)
       const [cmdQuery, setCmdQuery] = useState('')
       const [cmdIndex, setCmdIndex] = useState(0)
@@ -171,7 +228,7 @@
           setGroupId(groupOf(tab).gid)
         }, 180)
       }
-      useEffect(() => () => cancelDockClose(), [])
+      useEffect(() => () => { cancelDockClose(); cancelScrollCollapse() }, [])
       useEffect(() => { setGroupId(groupOf(tab).gid) }, [tab])
 
       /* Global ⌘K / Ctrl+K shortcut for quick-jump palette + Escape to dismiss dock */
@@ -206,6 +263,43 @@
         document.addEventListener('pointerdown', onPointerDown)
         return () => document.removeEventListener('pointerdown', onPointerDown)
       }, [dockOpen, tab])
+
+      /* The settings section can scroll in `window` or in any ancestor overflow
+         container. Scroll does not bubble, so listen in the capture phase on
+         `window` to catch both, and ignore nested horizontal strips inside nav. */
+      useEffect(() => {
+        const readScrollTop = target => {
+          if (target && target !== window && target !== document && typeof target.scrollTop === 'number') {
+            return target.scrollTop
+          }
+          if (typeof window.scrollY === 'number') return window.scrollY
+          if (typeof window.pageYOffset === 'number') return window.pageYOffset
+          return document.scrollingElement?.scrollTop ?? document.documentElement?.scrollTop ?? 0
+        }
+        const onScroll = event => {
+          const target = event?.target
+          const nav = navRef.current
+          if (target && target !== window && target !== document) {
+            if (nav && nav.contains?.(target)) return
+            const shell = nav?.closest?.('.ofm_shell') ?? shellRef.current
+            // Ignore inner code blocks / horizontal strips; only page-like ancestors scroll the shell.
+            if (shell && !(target === shell || target.contains?.(shell))) return
+          }
+          const top = readScrollTop(target)
+          lastScrollTop.current = top
+          if (top <= 16) {
+            cancelScrollCollapse()
+            if (scrollHiddenRef.current) applyScrollHidden(false)
+            return
+          }
+          if (top > 64 && !dockOpenRef.current && !navPointerInside.current && !navFocusWithin.current) {
+            cancelScrollCollapse()
+            applyScrollHidden(true)
+          }
+        }
+        window.addEventListener('scroll', onScroll, true)
+        return () => window.removeEventListener('scroll', onScroll, true)
+      }, [])
 
       /* Row 1's glider follows the hovered/selected group inside the island. */
       useEffect(() => {
@@ -255,6 +349,13 @@
         setGroupId(groupOf(id).gid)
         setDockOpen(false)
         setCmdOpen(false)
+        try {
+          requestAnimationFrame(() => {
+            const workspace = document.getElementById('ofm-workspace')
+            workspace?.scrollTo?.({ top: 0, behavior: 'auto' })
+            workspace?.parentElement?.scrollTo?.({ top: 0, behavior: 'auto' })
+          })
+        } catch { /* scrolling is a convenience, never a navigation failure */ }
       }
       const goStudio = page => {
         setStudioPage(page)
@@ -273,18 +374,14 @@
         className: 'ofm_nav',
         ref: navRef,
         'data-dock': dockOpen ? 'open' : 'closed',
-        onMouseEnter: cancelDockClose,
-        onMouseLeave: scheduleDockClose,
+        'data-scroll-hidden': scrollHidden && !dockOpen ? 'true' : 'false',
+        onMouseEnter: revealNavForHover,
+        onMouseLeave: leaveNavHover,
+        onFocus: revealNavForFocus,
+        onBlur: leaveNavFocus,
       },
         /* Floating Dynamic Island capsule: brand+active page | 5 primary groups | ⌘K quick jump */
-        h('div', {
-          className: 'ofm_island',
-          onMouseMove: event => {
-            const rect = event.currentTarget.getBoundingClientRect()
-            event.currentTarget.style.setProperty('--ofm-mx', `${Math.round(event.clientX - rect.left)}px`)
-            event.currentTarget.style.setProperty('--ofm-my', `${Math.round(event.clientY - rect.top)}px`)
-          },
-        },
+        h('div', { className: 'ofm_island' },
           h('button', {
             type: 'button',
             className: 'ofm_navbrand',
@@ -445,17 +542,21 @@
 
       const page = tab === 'guide' ? h(GuidePage, { t, data, go: jumpTo, goStudio })
         : tab === 'studio' ? h(StudioPage, { t, page: studioPage, go: jumpTo, summary })
+        : tab === 'agents' ? h(StudioPage, { t, page: 'agents', go: jumpTo, summary })
+        : tab === 'profiles' ? h(StudioPage, { t, page: 'library', go: jumpTo, summary })
         : tab === 'workspace'
         ? h(WorkspacePage, { t, summary, section: workspaceSection, onSelect: setWorkspaceSection })        : tab === 'extensions'
           ? h(ExtensionsPage, { t, onChanged: summary.reload })
           : tab === 'channels'
-        ? h(ChannelsPage, { t, ctx, summary })
+        ? h(ChannelsPage, { t, ctx, summary: summary?.data, goStudio, stats: stats?.data ?? stats })
         : tab === 'aggregate'
           ? h(AggregatePage, { t, summary })
           : tab === 'saver'
             ? h(SaverPage, { t })
             : tab === 'routing'
               ? h(RoutingPage, { t })
+              : tab === 'quota'
+                ? h(QuotaPage, { t, ctx })
               : tab === 'ledger'
                 ? h(LedgerPage, { t, ctx })
                 : tab === 'logs'

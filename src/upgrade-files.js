@@ -178,14 +178,27 @@ const PLUGIN_SDK_GENERATED = 'packages/plugin-sdk/generated'
 // generated build trees cannot silently join the backup or deletion sweep.
 const PACKAGE_RUNTIME_DIRS = [
   'packages/local-hub',
+  'packages/standalone/agent-sessions',
   'packages/standalone/web',
   'packages/plugin-studio/web',
 ]
 const PACKAGE_RUNTIME_FILES = [
+  'packages/standalone/account-health.mjs',
+  'packages/standalone/agent-sessions.mjs',
+  'packages/standalone/cli.mjs',
   'packages/standalone/workbench.mjs',
   'packages/standalone/library.mjs',
+  'packages/standalone/components.json',
+  'packages/standalone/desktop-update.mjs',
+  'packages/standalone/eac.mjs',
   'packages/standalone/embeddings-forward.mjs',
+  'packages/standalone/feedback.mjs',
+  'packages/standalone/login-terminal.mjs',
+  'packages/standalone/management.mjs',
   'packages/standalone/release-notes.mjs',
+  'packages/standalone/providers.mjs',
+  'packages/standalone/routing.mjs',
+  'packages/standalone/service.mjs',
   'packages/standalone/client-terminal.mjs',
   'packages/standalone/open-external.mjs',
 ]
@@ -480,7 +493,6 @@ async function backupPackage(pkgDir, backupDir) {
   const snapshot = packageSnapshot(realPkgRoot)
   const pending = `${backupDir}.pending-${crypto.randomUUID()}`
   const previous = `${backupDir}.previous-${crypto.randomUUID()}`
-  let movedPrevious = false
   try {
     makeDirectory(pending)
     for (const file of snapshot.files) {
@@ -496,18 +508,28 @@ async function backupPackage(pkgDir, backupDir) {
     const receipt = path.join(pending, '.ofm-backup.json')
     fs.writeFileSync(receipt, JSON.stringify(snapshot))
     syncCreatedFile(receipt)
-    if (fs.existsSync(backupDir)) {
-      await renameWithRetry(backupDir, previous)
-      movedPrevious = true
-    }
+    const hadPrevious = fs.existsSync(backupDir)
     try {
+      if (hadPrevious) await renameWithRetry(backupDir, previous)
       await renameWithRetry(pending, backupDir)
     } catch (error) {
-      if (movedPrevious) await renameWithRetry(previous, backupDir)
+      // A directory sync can fail after a successful rename. Undo the
+      // displacement only while the destination is still missing.
+      if (!hadPrevious || fs.existsSync(backupDir) || !fs.existsSync(previous)) throw error
+      try {
+        await renameWithRetry(previous, backupDir)
+      } catch (restoreError) {
+        // The install hasn't started. This copy belongs to a prior upgrade,
+        // so report its location without selecting it for rollback.
+        if (!fs.existsSync(previous)) throw error
+        const message = 'could not place the new backup (' + error.message
+          + ') or restore the previous one (' + restoreError.message + '). Previous backup retained at ' + previous
+        throw Object.assign(new Error(message, { cause: error }), { code: error.code })
+      }
       throw error
     }
     // Failure to clean an older copy does not invalidate the new verified copy.
-    if (movedPrevious) {
+    if (hadPrevious) {
       try { removeSync(previous, { recursive: true, force: true }) } catch { /* retain it */ }
     }
     return snapshot.files.length

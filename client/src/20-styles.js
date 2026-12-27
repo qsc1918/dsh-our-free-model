@@ -76,6 +76,16 @@
 .ofm_tag.fast{color:var(--dsw-alias-state-success-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent);font-weight:650}
 .ofm_card.pinned{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 42%,var(--dsw-alias-border-l2));box-shadow:inset 0 1px 0 rgb(255 255 255 / 6%),0 2px 6px color-mix(in srgb,var(--dsw-alias-state-error-primary) 14%,transparent),0 6px 18px color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}
 .ofm_card.pinned:hover{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 62%,var(--dsw-alias-border-l2))}
+.ofm_channel{gap:10px}
+.ofm_channelhead{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+.ofm_channelhead>strong{min-width:0;overflow-wrap:anywhere;font-size:13px;font-weight:600}
+.ofm_chansel{flex:none;width:18px;height:18px;accent-color:var(--dsw-alias-state-business-primary)}
+.ofm_chanmanage{flex-wrap:wrap;gap:8px;padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}
+.ofm_chanmanage label{display:inline-flex;align-items:center;gap:5px}
+.ofm_chanhide{padding:4px 8px;min-height:24px;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.ofm_channel[data-hidden="true"]{opacity:.58}
+.ofm_quicknav{flex-wrap:wrap;gap:6px;padding:2px 0 6px}
+.ofm_quicknav .ofm_note{margin-right:4px}
 .ofm_metrics{display:flex;gap:12px;font-size:11px;color:var(--dsw-alias-label-tertiary);flex-wrap:wrap}
 .ofm_metrics b{color:var(--dsw-alias-label-secondary);font-weight:600;font-variant-numeric:tabular-nums}
 /* ══ 性能条（复刻站点模型广场：成功率柱 + 延迟 + 吞吐 + 详情） ═════════ */
@@ -227,6 +237,8 @@
 .ofm_step{height:3px;flex:1;border-radius:99px;background:var(--dsw-alias-border-l2);transition:background .3s ease}
 .ofm_step[data-on="true"]{background:var(--dsw-alias-state-business-primary);box-shadow:0 0 6px color-mix(in srgb,var(--dsw-alias-state-business-primary) 55%,transparent)}
 .ofm_annbody{padding:2px 22px 18px;max-height:min(48vh,420px);overflow:auto;display:flex;flex-direction:column;gap:12px}
+.ofm_perfshots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,236px),1fr));align-items:start;gap:12px;flex:none;min-width:0}
+.ofm_perfshots img{display:block;width:100%;min-width:0;height:auto;border-radius:10px}
 .ofm_annbody h3{margin:0;font-size:13.5px;font-weight:660}
 .ofm_annbody p,.ofm_annbody li{font-size:12.5px;line-height:1.72;color:var(--dsw-alias-label-secondary);margin:0}
 .ofm_annbody ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px}
@@ -649,8 +661,7 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
    shell, which keeps it behind our content and above the app background without
    ever escaping into the shell's own stacking order. */
 .ofm_shell{position:relative;display:flex;flex-direction:column;gap:18px;max-width:1120px;isolation:isolate}
-@keyframes ofmdrift{0%{transform:translate3d(0,0,0) scale(1)}50%{transform:translate3d(3vw,2vh,0) scale(1.09)}100%{transform:translate3d(-3vw,-2vh,0) scale(.96)}}
-.ofm_nav{position:sticky;top:0;z-index:30;display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px 12px;padding:10px 12px;border-radius:16px;border:1px solid color-mix(in srgb,var(--dsw-alias-border-l2) 82%,transparent);background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 62%,transparent);backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:inset 0 1px 0 rgb(255 255 255 / 7%),0 8px 26px rgb(0 0 0 / 10%)}
+.ofm_nav{position:sticky;top:6px;z-index:40;display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px 12px;padding:10px 12px;border-radius:16px;border:1px solid color-mix(in srgb,var(--dsw-alias-border-l2) 82%,transparent);background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}
 .ofm_navbrand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:14px;letter-spacing:-.2px;white-space:nowrap}
 .ofm_navmark{width:26px;height:26px;border-radius:9px;display:grid;place-items:center;flex:none;background:linear-gradient(145deg,var(--dsw-alias-state-business-primary),color-mix(in srgb,var(--dsw-alias-state-business-primary) 42%,#3ECFA0));box-shadow:0 4px 12px color-mix(in srgb,var(--dsw-alias-state-business-primary) 40%,transparent),inset 0 1px 0 rgb(255 255 255 / 22%)}
 .ofm_navmark svg{width:16px;height:16px;fill:#fff}
@@ -823,9 +834,10 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 .ofm_chan[data-state="on"]{border-color:color-mix(in srgb,var(--chan-accent,var(--dsw-alias-state-business-primary)) 34%,var(--dsw-alias-border-l2))}
 .ofm_chan[data-state="idle"]::before{background:linear-gradient(90deg,var(--dsw-alias-state-warning-primary,#f0a441),transparent);opacity:.6}
 .ofm_chan[data-state="off"]::before{background:linear-gradient(90deg,var(--dsw-alias-label-tertiary),transparent);opacity:.5}
-/* 按钮：异步进行中显示内联 spinner（aria-busy 锚点，文字仍保留占位避免布局跳动） */
-.ofm_btn[aria-busy="true"]{position:relative;color:transparent !important;pointer-events:none}
-.ofm_btn[aria-busy="true"]::after{content:"";position:absolute;left:50%;top:50%;width:13px;height:13px;margin:-6.5px 0 0 -6.5px;border-radius:50%;border:2px solid color-mix(in srgb,currentColor 30%,var(--dsw-alias-label-secondary));border-top-color:var(--dsw-alias-label-primary);animation:ofm-btn-spin .7s linear infinite}
+/* 按钮：忙碌时保留文字，左侧内边距里放一个小转圈，按钮宽度不变。
+   转圈用 ::before：::after 属于扫光条，会被下面几条规则清空或强制改宽。 */
+.ofm_btn[aria-busy="true"]{position:relative;pointer-events:none}
+.ofm_btn[aria-busy="true"]::before{content:"";position:absolute;left:3px;top:50%;width:9px;height:9px;margin-top:-4.5px;box-sizing:border-box;border-radius:50%;border:1.5px solid currentColor;border-right-color:transparent;animation:ofm-btn-spin .8s linear infinite}
 @keyframes ofm-btn-spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.ofm_root *,.ofm_root *::before,.ofm_root *::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important}}
 /* ═══ 精密仪器精修层（世界观：原厂仪器手感）：颜色听宿主，质感在阻尼。曲线 --ease-instrument 冲得快落得稳，--ease-settle 极轻过冲。退场比进场快。 ═══ */
@@ -1341,10 +1353,32 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 .ofm_root[data-ofm-effects="off"] :not(.ofm_tank):not(.ofm_tank *)::after{
  animation:none!important;transition:none!important;filter:none!important;
 }
-.ofm_root[data-ofm-effects="off"] :is(.ofm_nav,.ofm_panel,.ofm_hero,.ofm_glass){background:var(--dsw-alias-bg-layer-2)!important}
+.ofm_root[data-ofm-effects="off"] :is(.ofm_panel,.ofm_hero,.ofm_glass){background:var(--dsw-alias-bg-layer-2)!important}
+.ofm_root[data-ofm-effects="off"] .ofm_nav{background:transparent!important}
 .ofm_root[data-ofm-effects="off"] :is(.ofm_recoglow,.ofm_recostarring){display:none!important}
 .ofm_root[data-ofm-effects="off"] :not(.ofm_tank):not(.ofm_tank *):is(:hover,:active){transform:none!important}
 .ofm_root[data-ofm-effects="off"] :is(.ofm_btn,.ofm_starbtn)::after{content:none!important}
+/* 关掉装饰不等于关掉操作反馈：变色、按压、开关、导航滑块和加载指示照常工作，
+   统一 120–180ms、不回弹、不循环（加载除外）。系统减少动态效果或画质为 low 时不生效。 */
+@media(prefers-reduced-motion:no-preference){
+ :root:not([data-ofm-quality="low"]) .ofm_root[data-ofm-effects="off"] :is(button,a,input,select,textarea,summary):not(.ofm_tank *){
+  transition:color .12s ease-out,background-color .12s ease-out,border-color .12s ease-out,box-shadow .12s ease-out,opacity .12s ease-out,transform .12s ease-out!important;
+ }
+ :root:not([data-ofm-quality="low"]) .ofm_root[data-ofm-effects="off"] :is(.ofm_btn,.ofm_minibtn,.ofm_engineicon,.ofm_navbrand,.ofm_navgroup,.ofm_tab,.ofm_cmdbtn):not(:disabled):not(.ofm_tank *):active{transform:scale(.97)!important}
+ :root:not([data-ofm-quality="low"]) .ofm_root[data-ofm-effects="off"] .ofm_switch i:not(.ofm_tank *),
+ :root:not([data-ofm-quality="low"]) .ofm_root[data-ofm-effects="off"] .ofm_switch i:not(.ofm_tank *)::after{
+  transition:transform .16s ease-out,background-color .16s ease-out,border-color .16s ease-out!important;
+ }
+ :root:not([data-ofm-quality="low"]) .ofm_root[data-ofm-effects="off"] :is(.ofm_groupglider,.ofm_tabglider):not(.ofm_tank *){
+  transition:transform .18s ease-out,width .18s ease-out,height .18s ease-out,opacity .12s ease-out!important;
+ }
+ :root:not([data-ofm-quality="low"]) .ofm_root[data-ofm-effects="off"] .ofm_nav .ofm_tabs:not(.ofm_tank *){
+  transition:opacity .14s ease-out,transform .16s ease-out!important;
+ }
+ :root:not([data-ofm-quality="low"]) .ofm_root[data-ofm-effects="off"] :is(.ofm_btn[aria-busy="true"],.ofm_enginestarting):not(.ofm_tank *)::before{
+  animation:ofm-btn-spin .8s linear infinite!important;
+ }
+}
 .ofm_tank[data-ofm-motion="off"] *{animation-play-state:paused!important}
 .ofm_root[data-ofm-active="false"] *,
 .ofm_root[data-ofm-active="false"] *::before,
@@ -1380,9 +1414,8 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 .ofm_workspacetab[aria-selected="true"]{background:var(--dsw-alias-bg-layer-3);border-color:var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary)}
 .ofm_workspacetab[aria-selected="true"]::after{transform:scaleX(1)}
 .ofm_workspacetab:focus-visible,.ofm_tab:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
-.ofm_workspaceview{min-width:0;animation:ofm_workspaceview_in .28s ease}
+.ofm_workspaceview{min-width:0}
 .ofm_workspaceview[hidden]{display:none}
-@keyframes ofm_workspaceview_in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .ofm_enginebar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;min-height:32px;margin-bottom:0}
 .ofm_enginebar h2{display:flex;align-items:center;gap:9px;margin:0;font-size:18px;font-weight:650}
 .ofm_enginebar h2::before{content:"";width:9px;height:9px;border-radius:3px;flex:none;background:linear-gradient(135deg,var(--dsw-alias-state-business-primary),var(--dsw-alias-state-success-primary))}
@@ -1395,9 +1428,8 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 .ofm_engineicon:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 .ofm_engineicon svg{display:block;width:16px;height:16px;transition:transform .3s ease}
 .ofm_engineicon:hover svg{transform:rotate(12deg)}
-.ofm_engineframe{display:block;width:100%;height:min(65dvh,clamp(420px,calc(100dvh - 340px),900px));border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color-scheme:normal;animation:ofm_engineframe_in .4s ease}
-@keyframes ofm_engineframe_in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.ofm_engineempty{display:flex;flex-direction:column;align-items:flex-start;gap:14px;padding:var(--ofm-s5) var(--ofm-s4);border:1px solid var(--dsw-alias-border-l1);border-radius:var(--ofm-r-l);background:var(--dsw-alias-bg-layer-2);box-shadow:inset 0 1px 0 rgb(255 255 255 / 4%);animation:ofm_workspaceview_in .3s ease}
+.ofm_engineframe{display:block;width:100%;height:min(65dvh,clamp(420px,calc(100dvh - 340px),900px));border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color-scheme:normal}
+.ofm_engineempty{display:flex;flex-direction:column;align-items:flex-start;gap:14px;padding:var(--ofm-s5) var(--ofm-s4);border:1px solid var(--dsw-alias-border-l1);border-radius:var(--ofm-r-l);background:var(--dsw-alias-bg-layer-2);box-shadow:inset 0 1px 0 rgb(255 255 255 / 4%)}
 .ofm_enginestarting{display:inline-flex;align-items:center;gap:9px}
 .ofm_enginestarting::before{content:"";width:13px;height:13px;border-radius:50%;flex:none;border:2px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 32%,transparent);border-top-color:var(--dsw-alias-state-business-primary);animation:ofm_engine_spin .9s linear infinite}
 @keyframes ofm_engine_spin{to{transform:rotate(360deg)}}
@@ -1482,6 +1514,7 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 .ofm_extorigins code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;padding:3px 8px;border-radius:7px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 74%,transparent);color:var(--dsw-alias-label-secondary)}
 .ofm_extdetail .ofm_anntitle{font-size:16.5px}
 .ofm_extdetail .ofm_annsub{overflow-wrap:anywhere}
+.ofm_extdetail .ofm_annfoot{flex-wrap:wrap;row-gap:8px}
 .ofm_extdetail .ofm_annfoot .ofm_badge{margin-left:0}
 /* 更新内容：详情弹层里的 newest-first 发布说明列表 */
 .ofm_changelog{list-style:none;margin:2px 0 0;padding:0;display:flex;flex-direction:column;gap:5px}
@@ -1726,6 +1759,8 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 .ofm_root .ofm_btn.ghost{background:transparent;border-color:transparent;box-shadow:none;color:var(--ofm-ink-2)}
 .ofm_root .ofm_btn.ghost:hover:not(:disabled){background:var(--ofm-well);border-color:var(--ofm-hair);color:var(--ofm-ink);box-shadow:none}
 .ofm_root .ofm_btn:disabled{opacity:.38;cursor:default;box-shadow:none;transform:none}
+/* 忙碌按钮同时是 disabled，文字要读得清 */
+.ofm_root .ofm_btn[aria-busy="true"]{opacity:.72}
 /* 「连接」等渠道主动作在无 connection 时是 disabled：保持主按钮形状、只降透明度，
    免得它变成一块看不出是按钮的灰块。 */
 .ofm_root .ofm_chan .ofm_btn.primary:disabled{opacity:.5}
@@ -2102,8 +2137,8 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
    灵动胶囊导航 + ⌘K 快捷跳页（Dynamic Island Capsule）
    平时仅占单行悬浮胶囊（~46px）：左品牌+当前页指示、中 5 大主分组、右 ⌘K 按钮；
    鼠标悬停或点击分组时，下方居中丝滑弹射出该分组的子页签气泡条（不占文档流高度）；
-   交互动效（滑片、呼吸点、气泡弹簧展开、按钮微缩放、光晕追随）独立保留，
-   即使默认 data-ofm-effects="off" 也不被杀掉（仅跟随系统 prefers-reduced-motion）。
+   默认 data-ofm-effects="off" 时，滑片、页签条展开和按压仍有不回弹的短过渡
+   （见上方「操作反馈」规则）；呼吸点、扫影和回弹只在打开视觉特效后出现。
    ═══════════════════════════════════════════════════════════════════════ */
 @keyframes ofm-island-pulse{
   0%,100%{transform:scale(1);box-shadow:0 0 0 0 color-mix(in srgb,var(--ofm-accent,var(--dsw-alias-state-business-primary)) 60%,transparent)}
@@ -2134,10 +2169,12 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
   background:transparent!important;
   backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
   box-shadow:none!important;overflow:visible;
+  transition:height .2s cubic-bezier(.16,1,.3,1)!important;
 }
 .ofm_root .ofm_island{
   position:relative;z-index:2;
   display:inline-flex;align-items:center;gap:6px;
+  flex:none;
   max-width:100%;min-width:0;padding:5px 7px 5px 9px;
   border-radius:999px;overflow:hidden;
   border:1px solid color-mix(in srgb,var(--dsw-alias-border-l2) 86%,transparent);
@@ -2149,15 +2186,22 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
     inset 0 1px 0 rgb(255 255 255 / 13%);
   transition:border-color .24s cubic-bezier(.16,1,.3,1),box-shadow .28s cubic-bezier(.16,1,.3,1),transform .28s cubic-bezier(.34,1.56,.64,1)!important;
 }
-/* 指针追随柔光 */
-.ofm_root .ofm_island::before{
-  content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
-  background:radial-gradient(160px circle at var(--ofm-mx,50%) var(--ofm-my,50%),color-mix(in srgb,var(--ofm-accent,var(--dsw-alias-state-business-primary)) 22%,transparent),transparent 70%);
-  opacity:0;
-  transition:opacity .28s ease!important;
+/* 滚动离开顶部后胶囊收起，只留 12px 全透明顶部触发条；悬停、focus-within 或展开 dock 时恢复。
+   overflow:hidden 只在收起态裁剪上移的胶囊，避免遮挡下方文字；展开态与默认态保持 visible。 */
+.ofm_root .ofm_nav[data-scroll-hidden="true"]:not([data-dock="open"]):not(:hover):not(:focus-within){
+  height:12px;min-height:12px;overflow:hidden;
+  background:transparent!important;box-shadow:none!important;border-color:transparent!important;
+  pointer-events:auto;
 }
-.ofm_root .ofm_island:hover::before,
-.ofm_root .ofm_nav[data-dock="open"] .ofm_island::before{opacity:1}
+.ofm_root .ofm_nav[data-scroll-hidden="true"]:not([data-dock="open"]):not(:hover):not(:focus-within) .ofm_island{
+  opacity:0;transform:translateY(-120%);pointer-events:none;box-shadow:none!important;
+}
+.ofm_root .ofm_nav .ofm_island{
+  transition:border-color .24s cubic-bezier(.16,1,.3,1),box-shadow .28s cubic-bezier(.16,1,.3,1),transform .22s cubic-bezier(.16,1,.3,1),opacity .18s ease!important;
+}
+.ofm_root .ofm_nav::before{
+  content:none!important;background:transparent!important;box-shadow:none!important;
+}
 /* 胶囊顶部流光扫影 */
 .ofm_root .ofm_island::after{
   content:"";position:absolute;top:0;bottom:0;left:0;width:36%;pointer-events:none;
@@ -2428,9 +2472,8 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
   .ofm_root .ofm_nav .ofm_tab{padding:5px 10px;font-size:11.5px}
   .ofm_root .ofm_cmdkbd{display:none}
 }
-/* Windows 关闭透明效果或无 backdrop-filter 支持时提高不透明度，保证清晰可读 */
+/* Windows 关闭透明效果或无 backdrop-filter 支持时提高浮层不透明度，保证清晰可读（胶囊保持轻量半透明） */
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
-  .ofm_root .ofm_island,
   .ofm_root .ofm_nav .ofm_tabs,
   .ofm_root .ofm_cmdbox{
     background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 97%,transparent)!important;
@@ -2629,10 +2672,27 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 }
 
 /* Shared rules include portals mounted outside the settings root. */
-.ofm_root :is(.ofm_panel,.ofm_hero,.ofm_glass,.ofm_island,.ofm_nav .ofm_tabs),
+.ofm_root :is(.ofm_panel,.ofm_hero,.ofm_glass,.ofm_nav .ofm_tabs),
 .ofm_ann,.ofm_modal,.ofm_toast,.ofm_root .ofm_cmdbox{
   background:var(--dsw-alias-bg-layer-2,#202124)!important;
   backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+}
+.ofm_root .ofm_island{
+  background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 86%,transparent)!important;
+  backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+}
+.ofm_root .ofm_nav,
+.ofm_root .ofm_nav::before,
+.ofm_root .ofm_nav::after{
+  background:transparent!important;background-image:none!important;box-shadow:none!important;
+}
+.ofm_root .ofm_nav[data-scroll-hidden="true"]:not([data-dock="open"]):not(:hover):not(:focus-within),
+.ofm_root .ofm_nav[data-scroll-hidden="true"]:not([data-dock="open"]):not(:hover):not(:focus-within)::before,
+.ofm_root .ofm_nav[data-scroll-hidden="true"]:not([data-dock="open"]):not(:hover):not(:focus-within)::after{
+  background:transparent!important;background-image:none!important;box-shadow:none!important;
+}
+.ofm_root .ofm_nav[data-scroll-hidden="true"]:not([data-dock="open"]):not(:hover):not(:focus-within) .ofm_island{
+  opacity:0!important;transform:translateY(-120%)!important;pointer-events:none!important;
 }
 .ofm_scrim,.ofm_root .ofm_cmdscrim{
   background:rgb(0 0 0 / 48%)!important;
@@ -2643,7 +2703,7 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
 .ofm_annbody,.ofm_modalbody,.ofm_cmdlist,.ofm_toastbody{min-height:0;overscroll-behavior:contain}
 .ofm_ann,.ofm_modal,.ofm_engineoverlay{overscroll-behavior:contain}
 @supports not (backdrop-filter:blur(1px)){
-  .ofm_glass,.ofm_ann,.ofm_modal,.ofm_toast,.ofm_root :is(.ofm_island,.ofm_nav .ofm_tabs,.ofm_cmdbox){
+  .ofm_glass,.ofm_ann,.ofm_modal,.ofm_toast,.ofm_root :is(.ofm_nav .ofm_tabs,.ofm_cmdbox){
     background:var(--dsw-alias-bg-layer-2,#202124)!important;
   }
 }
@@ -2664,7 +2724,6 @@ html[data-ofm-quality="low"] .ofm_updateprompt *::after{animation:none!important
   width:var(--ofm-glider-width,0px)!important;height:var(--ofm-glider-height,0px)!important;
   opacity:var(--ofm-glider-opacity,0)!important;will-change:auto!important;
 }
-.ofm_root .ofm_island::before{background-position:center;display:none!important}
 .ofm_root [aria-busy="true"],.ofm_scrim [aria-busy="true"],.ofm_toasts [aria-busy="true"]{cursor:progress}
 .ofm_scrim :focus-visible,.ofm_toasts :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 .ofm_scrim .ofm_btn[aria-busy="true"]{opacity:.65}
@@ -2691,6 +2750,7 @@ html[data-ofm-quality="low"] :is(.ofm_root,.ofm_scrim,.ofm_toasts) *::after{
 html[data-ofm-quality="low"] .ofm_root :is(.ofm_bubble,.ofm_fish,.ofm_tankrays,.ofm_recoglow,.ofm_recostarring){display:none!important}
 html[data-ofm-quality="low"] .ofm_root :is(.ofm_dot.ok,.ofm_navdot),
 html[data-ofm-quality="low"] .ofm_root .ofm_nav[data-dock] .ofm_tab{animation:none!important}
+html[data-ofm-quality="low"] .ofm_root .ofm_nav[data-dock],
 html[data-ofm-quality="low"] .ofm_root .ofm_nav[data-dock] *,
 html[data-ofm-quality="low"] .ofm_root .ofm_nav[data-dock] *::before,
 html[data-ofm-quality="low"] .ofm_root .ofm_nav[data-dock] *::after,
@@ -2704,9 +2764,66 @@ html[data-ofm-quality="low"] .ofm_root::before{content:none!important}
     animation:none!important;transition:none!important;scroll-behavior:auto!important;will-change:auto!important;
   }
   .ofm_root .ofm_dot.ok,.ofm_root .ofm_navdot,.ofm_root .ofm_nav[data-dock] .ofm_tab{animation:none!important}
-  .ofm_root .ofm_nav[data-dock] *,.ofm_root .ofm_nav[data-dock] *::before,.ofm_root .ofm_nav[data-dock] *::after,
+  .ofm_root .ofm_nav[data-dock],.ofm_root .ofm_nav[data-dock] *,.ofm_root .ofm_nav[data-dock] *::before,.ofm_root .ofm_nav[data-dock] *::after,
   .ofm_root .ofm_cmdscrim,.ofm_root .ofm_cmdscrim *{animation:none!important;transition:none!important}
   .ofm_root :is(.ofm_bubble,.ofm_fish,.ofm_tankrays,.ofm_recoglow,.ofm_recostarring){display:none!important}
 }
+.ofm_quota .ofm_quota_metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin:16px 0}
+.ofm_quota_metric{display:grid;gap:4px;padding:13px 14px;min-height:88px}
+.ofm_quota_metric span,.ofm_quota_metric small{color:var(--dsw-alias-label-secondary);font-size:12px}
+.ofm_quota_metric strong{font-size:20px;line-height:1.2;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ofm_quota_alerts{display:grid;gap:8px;margin:12px 0}
+.ofm_quota_sectionhead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.ofm_quota_sectionhead h3,.ofm_quota_sectionhead h4{margin:0}
+.ofm_quota_alertlist{display:flex;flex-wrap:wrap;gap:8px}
+.ofm_quota_alert{display:flex;align-items:center;gap:8px;padding:6px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-layer-2);font-size:12px}
+.ofm_quota_layout{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-items:start}
+.ofm_quota_layout:has(.ofm_quota_detail){grid-template-columns:minmax(0,1fr) minmax(320px,.56fr)}
+.ofm_quota_grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:12px}
+.ofm_quota_provider{display:grid;gap:11px;padding:16px;border-radius:16px;background:linear-gradient(180deg,var(--dsw-alias-bg-layer-2),var(--dsw-alias-bg-layer-3))}
+.ofm_quota_providerhead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.ofm_quota_providerhead h3{margin:0;font-size:16px}
+.ofm_quota_providerhead>div:first-child{display:grid;gap:2px;min-width:0}
+.ofm_quota_providerbadges{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.ofm_quota_worst{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:9px;background:var(--dsw-alias-bg-layer-3);font-size:11px;color:var(--dsw-alias-label-secondary)}
+.ofm_quota_worst strong{color:var(--dsw-alias-label-primary);font-size:13px}
+.ofm_quota_accounts{display:grid;gap:9px}
+.ofm_quota_accounts .ofm_quota_card{border-radius:12px;background:var(--dsw-alias-bg-layer-2)}
+.ofm_quota_accounts .ofm_quota_cardbutton{padding:12px}
+.ofm_quota_card{padding:0;overflow:hidden;transition:border-color .18s,box-shadow .18s}
+.ofm_quota_card.is-selected{border-color:var(--dsw-alias-state-business-primary);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+.ofm_quota_cardbutton{display:grid;gap:11px;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:15px;cursor:pointer}
+.ofm_quota_cardbutton:focus-visible{outline:none;box-shadow:inset 0 0 0 2px var(--dsw-alias-state-business-primary)}
+.ofm_quota_cardhead{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.ofm_quota_cardhead>div{display:grid;gap:2px;min-width:0}
+.ofm_quota_cardhead strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ofm_quota_state,.ofm_quota_cardfoot,.ofm_quota_windowmeta{display:flex;justify-content:space-between;gap:8px;color:var(--dsw-alias-label-secondary);font-size:12px}
+.ofm_statusdot{width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-success-primary,#2f9e6f);margin-right:5px;display:inline-block}
+.ofm_statusdot.warn{background:var(--dsw-alias-state-warning-primary,#b7791f)}
+.ofm_quota_windows{display:grid;gap:10px}
+.ofm_quota_window{display:grid;gap:6px;min-width:0}
+.ofm_quota_windowhead{display:flex;justify-content:space-between;gap:8px;font-size:12px;font-weight:600}
+.ofm_quota_bar{display:grid;gap:5px}
+.ofm_quota_track{height:8px;border-radius:999px;background:var(--dsw-alias-bg-layer-3);overflow:hidden}
+.ofm_quota_track span{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,var(--dsw-alias-state-business-primary),var(--dsw-alias-state-success-primary,#2f9e6f));transition:width .28s var(--ease-instrument)}
+.ofm_quota_track span[data-known="false"]{width:0!important}
+.ofm_quota_barlabels{display:flex;justify-content:space-between;gap:8px;color:var(--dsw-alias-label-secondary);font-size:11px}
+.ofm_quota_ring{position:relative;display:grid;place-items:center;width:92px;height:92px;margin:2px auto;border-radius:50%;background:conic-gradient(var(--dsw-alias-state-business-primary) var(--quota-pct),var(--dsw-alias-bg-layer-3) 0)}
+.ofm_quota_ring::after{content:"";position:absolute;inset:7px;border-radius:50%;background:var(--dsw-alias-bg-layer-2)}
+.ofm_quota_ring>span{position:relative;z-index:1;display:grid;justify-items:center;gap:1px}
+.ofm_quota_ring strong{font-size:15px;font-variant-numeric:tabular-nums}
+.ofm_quota_ring small{font-size:10px;color:var(--dsw-alias-label-secondary)}
+.ofm_quota_detail{position:sticky;top:14px;display:grid;gap:13px;padding:18px;max-height:calc(100vh - 40px);overflow:auto}
+.ofm_quota_detail h3,.ofm_quota_detail h4{margin:0}
+.ofm_quota_facts{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:0}
+.ofm_quota_facts>div{display:grid;gap:2px;padding:8px 9px;border-radius:9px;background:var(--dsw-alias-bg-layer-3)}
+.ofm_quota_facts dt{color:var(--dsw-alias-label-secondary);font-size:11px;margin:0}
+.ofm_quota_facts dd{margin:0;font-size:13px;overflow-wrap:anywhere}
+.ofm_quota_history{display:grid;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;overflow:hidden}
+.ofm_quota_historyrow{display:grid;grid-template-columns:130px minmax(0,1fr) 64px;gap:8px;padding:6px 8px;border-top:1px solid var(--dsw-alias-border-l1);font-size:11px;color:var(--dsw-alias-label-secondary)}
+.ofm_quota_historyrow:first-child{border-top:0}
+.ofm_quota_foot{display:flex;justify-content:space-between;gap:12px}
+@media(max-width:1180px){.ofm_quota .ofm_quota_metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.ofm_quota_layout:has(.ofm_quota_detail){grid-template-columns:minmax(0,1fr)}.ofm_quota_detail{position:static;max-height:none}}
+@media(max-width:720px){.ofm_quota .ofm_quota_metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ofm_quota_grid{grid-template-columns:minmax(0,1fr)}.ofm_quota_foot{flex-wrap:wrap}}
 `
 

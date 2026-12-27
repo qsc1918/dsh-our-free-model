@@ -279,6 +279,12 @@ registryPayload.plugins.push(
       { path: 'ui/app.js', body: badScript },
     ],
   }),
+  entry({ ...badScriptManifest, id: 'fixture-template-script' }, {}, {
+    pageFiles: [
+      { path: 'ui/index.html', body: pageHtml },
+      { path: 'ui/app.js', body: 'const status = `value ${fetch("/status")}`' },
+    ],
+  }),
 )
 signature = crypto.sign(null, Buffer.from(stableStringify(registryPayload)), privateKey).toString('base64')
 
@@ -304,7 +310,7 @@ console.log('=== 1. built-ins share the plugin registry ===')
   checkTrue('the built-ins are essential and ready', installed.filter(row => row.builtin).every(row => row.essential && row.state === 'ready'))
   checkTrue('a built-in cannot be uninstalled', await extensions.uninstall('core-channel-pack').then(() => false, error => /builtin/.test(error.message)))
   const contributions = extensions.contributions()
-  check('the channel pack contributes ten channels', contributions.channels.length, 10)
+  check('the channel pack contributes eleven channels', contributions.channels.length, 11)
   check('the aggregate directory contributes providers', contributions.providers.length > 50, true)
   check('the workbench contributes six clients', contributions.clients.length, 6)
 }
@@ -384,6 +390,8 @@ console.log('\n=== 7. hostile pages are refused before they are written ===')
   const before = extensions.listInstalled().length
   checkTrue('an external script is refused', await extensions.install('fixture-bad-page').then(() => false, error => /pre-install scan/.test(error.message)))
   checkTrue('a page fetch is refused', await extensions.install('fixture-bad-script').then(() => false, error => /pre-install scan/.test(error.message)))
+  checkTrue('template expressions follow the page script rules', await extensions.install('fixture-template-script')
+    .then(() => false, error => /pre-install scan: ui\/app\.js: page script names a forbidden API/.test(error.message)))
   check('no hostile row was installed', extensions.listInstalled().length, before)
 }
 

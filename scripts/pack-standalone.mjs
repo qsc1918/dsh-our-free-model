@@ -43,6 +43,7 @@ const sourceFiles = [
   'packages/standalone/library.mjs',
   'packages/standalone/routing.mjs',
   'packages/standalone/feedback.mjs',
+  'src/feed.js',
   ...['business', 'contracts', 'credentials', 'images', 'runtime', 'worker']
     .map(name => `packages/standalone/channels/${name}.mjs`),
   'packages/standalone/web/index.html',
@@ -72,6 +73,12 @@ const sourceFiles = [
   'src/canonical-json.js',
   'src/registry-locators.js',
   'src/plugin-platform/production-config.mjs',
+  'src/plugin-platform/channel-snapshot.mjs',
+  'src/quota-center.mjs',
+  'src/plugin-platform/usage-read-model.mjs',
+  'src/gateway-keys.js',
+  'src/gateway-limits.js',
+  'src/channel-preferences.js',
   'src/plugin-platform/windows-powershell.mjs',
   'src/plugin-platform/windows-private-acl.mjs',
   'src/plugin-platform/sources/security.mjs',
@@ -104,6 +111,7 @@ const sourceFiles = [
   // embeddings-forward reads this file at runtime, outside the module import graph.
   'src/providers/eac-capabilities.json',
   'src/route/classify.js',
+  'src/route/account-selector.mjs',
   ...['index', 'inject', 'prompts', 'headroom'].map(name => `src/token-saver/${name}.js`),
   ...['index', 'constants', 'autodetect', 'applyFilter', 'hitLine', 'registry']
     .map(name => `src/token-saver/compact/${name}.js`),

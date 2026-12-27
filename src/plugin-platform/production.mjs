@@ -10,7 +10,7 @@ import { CANDIDATE_CAPABILITIES } from './candidate.mjs'
 import { createProductionAuthPorts } from './production-auth.mjs'
 import { openExternal } from '../open-external.js'
 import { prepareBuiltinCatalog } from './builtin-catalog-async.mjs'
-import { registerBuiltinUpgrade, builtinUpgrade, builtinUpgradeCandidates } from './builtin-catalog.mjs'
+import { registerBuiltinUpgrade, builtinUpgrade, builtinUpgradeCandidates, builtinUpgradeDigests } from './builtin-catalog.mjs'
 import { verifyArtifact } from './artifacts/index.mjs'
 import { setImmediate as yieldThread } from 'node:timers/promises'
 import { createProductionProcessPorts, validateProcessAccount } from './production-process.mjs'
@@ -340,14 +340,20 @@ export async function createProductionNativeCandidate({ extensionsRoot, bundleRo
     if (snapshotPackages.length === 0 && !builtinSource) throw new Error('NATIVE_PRODUCTION_PACKAGES_EMPTY')
   } catch (error) { for (const close of cleanups.reverse()) await close().catch(() => {}); throw error }
   logger.info?.(`our-free-model: prepared ${(builtinSource?.packages ?? snapshotPackages).length} native production package(s)`)
+  // A caller that selects packages (tests, focused fixtures) must not pay for
+  // installing and verifying every package in the shipped bundle. The install
+  // store only consumes `initialRequests` on first run, so limiting them keeps
+  // the first-run install aligned with the package filter.
+  const selectedIds = new Set(selected.map(row => row.id))
+  const initialRequests = builtinSource?.initialRequests.filter(row => selectedIds.has(row.id)) ?? []
   const installation = builtinSource && registerBuiltinUpgrade({
     catalog: builtinSource.catalog,
-    initialRequests: builtinSource.initialRequests,
+    initialRequests,
     authorize: () => true,
     signal,
-    onPhase: row => onPhase?.({ phase: `installation-${row.phase}`, total: builtinSource.initialRequests.length }),
+    onPhase: row => onPhase?.({ phase: `installation-${row.phase}`, total: initialRequests.length }),
     onStartup: onPhase,
-  }, builtinSource, path.resolve(dataDir))
+  }, { ...builtinSource, initialRequests }, path.resolve(dataDir))
   const initialize = createProductionInitializer(initializers)
   return {
     id: `production-${process.platform}-${process.arch}`,
@@ -395,12 +401,12 @@ export async function createProductionNativeCandidate({ extensionsRoot, bundleRo
         // A pin or explicit rollback can keep the previous reviewed adapter.
         // Unknown/removed overlays retain their state without host privileges.
         const upgrade = builtinUpgrade(installation)
-        const candidate = packageId === 'trae' && upgrade
-          ? builtinUpgradeCandidates(upgrade).find(row => row.artifactDigest === current?.artifactDigest)
-          : undefined
-        if (!candidate) continue
-        const root = path.join(dataDir, 'native-installation', 'artifacts', candidate.artifactDigest)
-        const checked = verifyArtifact(root, { expectedDigest: candidate.artifactDigest })
+        const allowed = builtinUpgradeDigests(upgrade)?.get(packageId)
+          ?? (packageId === 'trae' && upgrade ? new Set(builtinUpgradeCandidates(upgrade).map(row => row.artifactDigest)) : undefined)
+        const matchedDigest = allowed?.has(current?.artifactDigest) ? current.artifactDigest : undefined
+        if (!matchedDigest) continue
+        const root = path.join(dataDir, 'native-installation', 'artifacts', matchedDigest)
+        const checked = verifyArtifact(root, { expectedDigest: matchedDigest })
         await bindPackage({ id: packageId, root, checked })
       }
     },

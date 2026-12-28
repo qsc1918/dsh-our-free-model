@@ -47,7 +47,10 @@ import { parseRetryAfterMs } from './accounts/core/upstream-signals.js'
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 const REQUEST_ID_HEADER = 'x-ofm-request-id'
-const COMPLETION_PATHS = new Set(['/v1/chat/completions', '/chat/completions', '/v1/responses', '/responses'])
+const COMPLETION_PATHS = new Set([
+  '/v1/chat/completions', '/chat/completions', '/v1/responses', '/responses',
+  '/v1/messages', '/messages', '/v1/messages/count_tokens', '/messages/count_tokens',
+])
 const NO_TRACE = { step() {}, setOutcome() {} }
 
 /** Fixed-size diagnostics: never serialize caller headers, bodies or errors. */
@@ -569,8 +572,12 @@ export async function startForwardServer({ config, complete, modelRows, log = ()
       // Chunked uploads carry no Content-Length. A key with a TPM budget must
       // still reserve something or the budget is trivially bypassed, so such a
       // request reserves a small floor and is corrected after the body is read.
+      // GET/HEAD requests carry no body at all, so they must not reserve the
+      // chunked-upload floor: otherwise a model listing would spend token
+      // budget or be refused outright on a small TPM budget.
       const tpmBudget = Number.isSafeInteger(principal?.limits?.tpm) && principal.limits.tpm > 0
-      const estimateTokens = Number.isFinite(length) && length > 0 ? Math.ceil(length / 4) : tpmBudget ? 512 : 0
+      const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
+      const estimateTokens = Number.isFinite(length) && length > 0 ? Math.ceil(length / 4) : tpmBudget && hasBody ? 512 : 0
       let decision
       try {
         decision = gatewayAdmit({ principal, path, method: req.method, estimateTokens })

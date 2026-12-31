@@ -216,8 +216,12 @@ const suites = [
   ['channel-trae-cline-renewal', 'trae-cline-renewal-isolated-test.mjs', []],
   // TRAE 「测试」/「重测」探针必须带自己的目录，否则回退 SOLO 端点吃 4011。
   ['channel-trae-probe-catalog', 'trae-probe-catalog-test.mjs', []],
-  // agent-v3 任务传输（DSH_TRAE_AGENT_V3=1）：可选通道，默认关闭。
+  // agent-v3 任务传输（默认关闭，DSH_TRAE_AGENT_V3=1 或界面开关开启）。
   ['channel-trae-agent-v3', 'trae-agent-v3-test.mjs', []],
+  // 原生 agent-v5 传输（默认关闭，DSH_TRAE_AGENT_V5=1 或界面开关开启）。
+  ['channel-trae-agent-v5', 'trae-agent-v5-test.mjs', []],
+  // agent-v3 历史快照增量发送（实验性，默认关闭）。
+  ['channel-trae-agent-incremental', 'trae-agent-v3-incremental-test.mjs', []],
   // remote chat-session 传输（DSH_TRAE_REMOTE_SESSION=1）：可选通道，默认关闭。
   ['channel-trae-remote-session', 'trae-remote-session-test.mjs', []],
   ['channel-trae-remote-adapter', 'trae-remote-session-adapter-test.mjs', []],
@@ -249,6 +253,7 @@ const suites = [
   ['channel-card-status-refresh', 'channel-card-status-refresh-test.mjs', []],
   ['trae-max-context-ui', 'trae-max-context-ui-test.mjs', []],
   ['trae-max-context-product', 'trae-max-context-product-test.mjs', []],
+  ['trae-agent-v3-ui', 'trae-agent-v3-ui-test.mjs', []],
   ['channel-login', 'channel-login-test.mjs', []],
   ['channel-response-ui', 'channel-response-ui-test.mjs', []],
   ['channel-backup-ui', 'channel-backup-ui-test.mjs', []],
@@ -276,6 +281,9 @@ const suites = [
   ['desktop-update', 'desktop-update-test.mjs', []],
   ['standalone-desktop-regression', 'standalone-desktop-regression-test.mjs', []],
   ['standalone-page-lifecycle', 'standalone-page-lifecycle-test.mjs', []],
+  ['leaderboard', 'leaderboard-test.mjs', []],
+  ['leaderboard-frontend', 'leaderboard-frontend-test.mjs', []],
+  ['leaderboard-ui', 'leaderboard-ui-test.mjs', []],
   ['standalone-management', 'standalone-management-test.mjs', []],
   ['standalone-management-transport', 'standalone-management-transport-test.mjs', []],
   ['market-stats', '../packages/market-service/tests/market-stats.test.mjs', []],
@@ -299,6 +307,8 @@ const suites = [
   ['feedback-proxy', 'feedback-proxy-test.mjs', []],
   ['feedback-e2e', 'feedback-e2e-test.mjs', []],
   ['feedback-plugin', 'feedback-plugin-test.mjs', []],
+  ['community', 'community-test.mjs', []],
+  ['community-ui', 'community-ui-test.mjs', []],
   ['feedback-plugin-ui', 'feedback-plugin-ui-test.mjs', []],
   ['bun-fetch', 'bun-fetch-test.mjs', []],
   ['free-lane-compat', 'free-lane-compat-test.mjs', []],
@@ -387,6 +397,7 @@ const suites = [
   ['combo-advance', 'combo-advance-test.mjs', []],
   ['account-channel-routing', 'account-channel-routing-test.mjs', []],
   ['account-channel-model', 'account-channel-model-test.mjs', []],
+  ['catalog-announcement-loop', 'catalog-announcement-loop-test.mjs', []],
   ['prompt-saver', 'prompt-saver-test.mjs', []],
   ['anthropic', 'anthropic-test.mjs', []],
   ['eac-multimodal', 'eac-multimodal-test.mjs', []],

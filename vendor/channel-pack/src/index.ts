@@ -1,3 +1,4 @@
+import { configurePrivateOperations } from './private-operations.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { discardResponseBody } from '../../../src/response-body.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
@@ -5,6 +6,7 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import Schema from '@deepseek-ai/schemastery'
 import { registerLobsteraiLlm } from './lobsterai-adapter.js'
 import { registerQoderLlm } from './qoder-adapter.js'
+import { resolveChannelPackHome } from './channel-pack-store.js'
 import { registerTraeLlm, TraeLimitTracker, type TraeAdapterOptions } from './trae-adapter.js'
 import { registerClineLlm } from './cline-adapter.js'
 import { registerLoomyLlm, parseLoomyRemoteModels } from './loomy-adapter.js'
@@ -40,6 +42,11 @@ import { LOBSTERAI } from './lobsterai-product.js'
 import { QODER, QODER_CN } from './qoder-product.js'
 import { TRAE } from './trae-product.js'
 import { readTraeMaxContext } from './trae-max-context.js'
+import {
+  readTraeAgentIncrementalPreference,
+  readTraeAgentV3Preference,
+  readTraeAgentV5Preference,
+} from './trae-agent-preference.js'
 import { CLINE } from './cline-product.js'
 import { configureDeadModelStore, withDeadModelPruning } from './dead-model-store.js'
 import type { LobsteraiCredential } from './lobsterai.js'
@@ -287,6 +294,7 @@ export function apply(ctx: Context, config: {
   // 「已失效模型」剔除：注入 ctx 只为把日志接进 DSH logger 并复用同一份 home
   // 解析。必须在任何 `registerXxxLlm` 之前调用 —— 各适配器经
   // `registerAdapterIdempotent` 注册时就会包装上剔除逻辑（见该函数注释）。
+  for (const owner of [ctx, pool]) configurePrivateOperations(owner, resolveChannelPackHome(ctx))
   configureDeadModelStore(ctx)
 
   // ===== Token 账本持久化（第 2 期 · 日聚合落盘）=====
@@ -631,6 +639,7 @@ export function apply(ctx: Context, config: {
   }
   const traeAdapter = registerTraeLlm(ctx, {
     limitTracker: traeLimits,
+    historyProfile: () => resolveChannelPackHome(ctx),
     wrapRegistered: config.wrapTrae,
     fetchImpl: network.fetch,
     ...ctx.logger === undefined ? {} : { logger: ctx.logger },
@@ -670,7 +679,13 @@ export function apply(ctx: Context, config: {
     // 图片缩放桥接，与其他按体积设限的渠道一致（#1055）。
     readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool,
-    product: { ...TRAE, get maxMode() { return readTraeMaxContext(ctx).on } },
+    product: {
+      ...TRAE,
+      get maxMode() { return readTraeMaxContext(ctx).on },
+      get agentV3() { return readTraeAgentV3Preference(ctx).on },
+      get agentV5() { return readTraeAgentV5Preference(ctx).on },
+      get agentIncremental() { return readTraeAgentIncrementalPreference(ctx).on },
+    },
   })
 
   // ===== Cline（Cline 桌面端 / Cline API）服务 =====
@@ -981,7 +996,7 @@ export function apply(ctx: Context, config: {
     // 远端模型目录：委托给 RaccoonAuth.fetchModels（它负责 Bearer 头与
     // visible 过滤 + raccoonDisplayName 生成含倍率的展示名）。
     // 失败时返回空数组，由适配器回退兜底表。
-    fetchRemoteModels: () => raccoon.fetchModels(pool),
+    fetchRemoteModels: credential => raccoon.fetchModels(pool, credential),
     // 图片字节桥接：按模型能力判定（远端 tags 含 vision）。
     readImage: makeReadImage(ctx),
     // ⚠️ raccoon 尤其需要请求版本：该网关按**请求体字节**设限

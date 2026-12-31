@@ -415,6 +415,38 @@ export interface UsageModel {
   avgTtftMs?: number | null
   tps?: number | null
 }
+export interface LeaderboardEntry {
+  rank: number
+  nickname: string | null
+  tokens: number
+  requests: number | null
+  topModel: string | null
+  topChannel: 'eac' | null
+  trend: number | null
+}
+export interface LeaderboardTop {
+  period: string
+  kind: 'users'
+  generatedAt: string | null
+  entries: LeaderboardEntry[]
+}
+export type LeaderboardRank = { public: false } | {
+  public: true
+  rank: number
+  tokens: number | null
+  requests: number | null
+  participants: number
+}
+export interface LeaderboardShare { name: string; tokens: number | null; share: number | null }
+export interface LeaderboardOverview {
+  generatedAt: string | null
+  today: { tokens: number; publicContributors: number | null; anonymousContributors: number | null }
+  trend7d: { day: string; tokens: number | null }[]
+  growth30d: { day: string; contributors: number | null; tokens: number | null }[]
+  modelShare: LeaderboardShare[]
+  channelShare: LeaderboardShare[]
+  split: { input: number | null; output: number | null }
+}
 export interface Snapshot { summary: Summary; stats: Stats }
 export interface Host {
   navigate(page: Page): void

@@ -34,7 +34,7 @@ import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { externalUrl, openExternal } from './src/open-external.js'
 import { findBunExecutable } from './src/bun-fetch.js'
-import { ROUTE_LABELS, ROUTE_MAIN, ROUTE_REGION, createAccountChannelBridge } from './src/adapter.js'
+import { ROUTE_LABELS, ROUTE_MAIN, ROUTE_REGION, createAccountChannelBridge, createTopologyPublisher } from './src/adapter.js'
 import {
   DATA_DIR_NAME, resolveDshHome, publicModelVisibility, validateModelVisibility,
   visibilityLaneOf, isModelHiddenByGroup, isModelHiddenByLane, isModelHiddenByAllowlist,
@@ -64,8 +64,8 @@ import { releaseNotesPubliclyAllowed } from './packages/standalone/release-notes
 import { createPickStats } from './src/picks.js'
 import { PluginUpdater, installationIsManaged } from './src/updater.js'
 import { compareVersions } from './src/semver.js'
-import { selfReload, watchPackage, isReloading, canSafelyHotReload } from './src/reload.js'
-import { rejectionFor, isLoopbackHost, connectionAdmissionView } from './src/trust.js'
+import { selfReload, watchPackage, isReloading, hostLoader, canSafelyHotReload } from './src/reload.js'
+import { rejectionFor, isLoopbackHost, bindConnectionAdmission } from './src/trust.js'
 import { resolveAttributionUserAgent } from './adapter/kernel.js'
 import { buildAggregateCatalog, discoverModels, isAggregateEntry, setEacAccessReader, testProvider, freshEacAuthorization, visibleModelRows } from './src/aggregate.js'
 import { comboSettingsView, COMBO_STRATEGIES, hasComboCycle, isComboEntry, normalizeCombos, previewCombo } from './src/combos.js'
@@ -97,6 +97,8 @@ import {
 import { builtinDescriptors } from './src/plugins.js'
 import { createMagpieModels, combineSubscriptionRuntimes } from './src/magpie-models.js'
 import { DISCLAIMER, DISCLAIMER_VERSION, disclaimerAcknowledged } from './src/disclaimer.js'
+import { createLeaderboard } from './src/leaderboard/service.mjs'
+import { createLeaderboardApi } from './src/leaderboard/api.mjs'
 
 export { fromOpenAiMessages } from './src/core.js'
 import { buildStats } from './src/core.js'
@@ -259,6 +261,9 @@ export function apply(ctx, config) {
       .then(options => { prepareCandidateDirectory(nativeDirectory, options); return { ...options, dataDir: nativeDirectory } })
     : (explicitCandidate !== undefined ? Promise.resolve(explicitCandidate) : undefined)
   const { settings, stats, availability } = stores
+  let leaderboard
+  try { leaderboard = createLeaderboard({ dataDir }) }
+  catch { logger.warn?.('our-free-model leaderboard: disabled') }
   const previousInstalledVersion = String(settings.get().installedVersion ?? '')
   const releaseEacSettings = setEacSettingsReader(() => settings.get())
   ctx.effect(() => () => releaseEacSettings(), 'our-free-model: EAC settings')
@@ -407,15 +412,18 @@ export function apply(ctx, config) {
     }
     const egress = await eacProxyStatus(`${eacGatewayRoot(credential)}/auth/status`)
     const signal = AbortSignal.timeout(15_000)
-    let receivedResponse = false
+    let response
     try {
-      const response = await directFetch(`${eacGatewayRoot(credential)}/auth/status`, {
+      response = await directFetch(`${eacGatewayRoot(credential)}/auth/status`, {
         headers: { accept: 'application/json', ...(local === null ? {} : { 'x-ofm-user': local.token }) },
         signal,
       })
-      receivedResponse = true
-      const data = await response.json().catch(() => null)
-      if (!response.ok || typeof data?.authorized !== 'boolean') throw new Error('bad answer')
+      if (!response.ok) {
+        discardResponseBody(response)
+        throw new Error('gateway-status')
+      }
+      const data = await response.json()
+      if (typeof data?.authorized !== 'boolean') throw new Error('bad answer')
       const result = {
         ...base,
         configured: data.configured === true,
@@ -434,7 +442,7 @@ export function apply(ctx, config) {
     } catch (error) {
       const fallback = {
         ...base, authorized: local !== null, checkedAt: Date.now(),
-        ...eacStatusFailure(error, { receivedResponse, timedOut: signal.aborted, egress }),
+        ...eacStatusFailure(error, { response, timedOut: signal.aborted, egress }),
       }
       return generation === statusGeneration ? publishAccess(fallback) : eacAuthCache.data
     }
@@ -583,7 +591,7 @@ export function apply(ctx, config) {
   }
   /** The status payload, including the per-version prompt gate the browser uses. */
   function updateView() {
-    const hotReloadAvailable = canSafelyHotReload(ctx.loader, PKG_URL.href)
+    const hotReloadAvailable = canSafelyHotReload(hostLoader(ctx), PKG_URL.href)
     const status = {
       ...updater.status(),
       hotReloadAvailable,
@@ -796,6 +804,10 @@ export function apply(ctx, config) {
       const lane = sealedCredentialOf()
       return lane?.mode === 'worker' ? { ...lane, userToken: readEacUser()?.token ?? null } : lane
     },
+    onSealedStarRequired: () => {
+      statusGeneration++
+      publishAccess({ ...eacAuthCache.data, unverified: true })
+    },
     onSealedUnavailable: () => logger.warn?.('our-free-model: the sealed lane is not available in this composition (no recognized host profile); its models stay hidden'),
     onTopology: () => emitTopology(),
   })
@@ -815,7 +827,10 @@ export function apply(ctx, config) {
     openAiModelRows: () => visibleModelRows(openAiMediaRows(publicModelRows(), state(), eacModels), eacAuth.cached(), state().catalog),
   }
   ctx.effect(() => () => accountChannelRuntime.dispose(), 'our-free-model: account channel bridge')
+  const initialRoutes = [ROUTE_MAIN, ROUTE_REGION]
+  const topology = createTopologyPublisher(ctx, initialRoutes, next => registration.replace(next))
   ctx.on?.('llm/adapters-updated', () => {
+    if (disposed || topology.consumeEcho()) return
     void accountChannelRuntime.refresh().catch(error => logger.warn?.(`our-free-model: account catalog unavailable (${error?.message ?? error})`))
     void refreshNativeModelsForTraePreference().catch(error => logger.warn?.(`our-free-model: native TRAE model catalog refresh failed (${error.code ?? 'CATALOG_FAILED'})`))
   })
@@ -834,7 +849,7 @@ export function apply(ctx, config) {
 
   // ── registration ────────────────────────────────────────────────────────────
   const routes = () => Object.keys(state().membership)
-  const registration = ctx.llm.registerAdapter([ROUTE_MAIN, ROUTE_REGION], adapter)
+  const registration = ctx.llm.registerAdapter(initialRoutes, adapter)
   ctx.llm.registerConfigurableProviders?.([
     { provider: ROUTE_MAIN, displayName: ROUTE_LABELS[ROUTE_MAIN], settingsNs: ctx.fiber?.entry?.options?.id ?? name, settingsPath: [] },
   ])
@@ -859,9 +874,7 @@ export function apply(ctx, config) {
       }))
   })
 
-  ctx.on?.('loader/volatile-update', () => {
-    registration.replace(routes())
-  })
+  ctx.on?.('loader/volatile-update', emitTopology)
 
   /**
    * A freshly started outlet needs a moment before its nodes carry traffic: the
@@ -1379,7 +1392,7 @@ export function apply(ctx, config) {
     const status = updater.status()
     if (status.applying) throw new Error('an upgrade is already running')
     if (status.recoveryRequired) throw new Error('restore the retained upgrade backup before reloading')
-    if (status.restartRequired || !canSafelyHotReload(ctx.loader, PKG_URL.href)) {
+    if (status.restartRequired || !canSafelyHotReload(hostLoader(ctx), PKG_URL.href)) {
       return { ok: false, error: 'safe hot reload is unavailable in this host; restart the host to load installed files', restored: true, restartRequired: true }
     }
     const result = await selfReload(ctx, { logger, packageUrl: PKG_URL.href, entryUrl: ENTRY_URL })
@@ -1401,7 +1414,7 @@ export function apply(ctx, config) {
         // keep using the proxy while the owned legacy process releases its image.
         beforeInstall: async () => { resumeEngine = await magpieEngine.pauseForUpgrade() },
         activate: async (installed, candidateUrl) => {
-          if (!canSafelyHotReload(ctx.loader, PKG_URL.href)) {
+          if (!canSafelyHotReload(hostLoader(ctx), PKG_URL.href)) {
             return { ok: false, error: 'safe hot reload is unavailable in this host; restart the host to load installed files', restored: true, restartRequired: true }
           }
           pending = { version: installed.version }
@@ -1438,7 +1451,7 @@ export function apply(ctx, config) {
    */
   let watcher = undefined
   function syncWatcher() {
-    const safeReload = canSafelyHotReload(ctx.loader, PKG_URL.href)
+    const safeReload = canSafelyHotReload(hostLoader(ctx), PKG_URL.href)
     if (!managed && settings.get().autoReloadWatch === true && !safeReload) {
       settings.update({ autoReloadWatch: false })
       settings.flush()
@@ -1473,24 +1486,7 @@ export function apply(ctx, config) {
    * the `ctx.inject` at the end of this section).
    */
   const optional = service => (typeof ctx.get === 'function' ? ctx.get(service) : undefined)
-  /**
-   * The trust fence's view of the connection service, looked up per request.
-   *
-   * The browser half publishes `connection` after plugins have loaded, so reading
-   * it once here would freeze in "absent" and leave every request on the replica
-   * fence for the life of the process. The view takes the service *thunk* rather
-   * than the service, and its `admit` answers `undefined` — not a no-op function
-   * — while the service is missing, which is what makes the fence fall through to
-   * its own structural check instead of reading as "admitted".
-   */
-  let admittedConnection
-  ctx.inject(['connection', 'connection.authentication'], scoped => {
-    scoped.effect(() => {
-      admittedConnection = typeof scoped.get === 'function' ? scoped.get('connection') : undefined
-      return () => { admittedConnection = undefined }
-    }, 'our-free-model: connection trust')
-  })
-  const fenceConnection = connectionAdmissionView(() => admittedConnection ?? optional('connection'))
+  const fenceConnection = bindConnectionAdmission(ctx)
   // ── the absorbed free-channel pack ──────────────────────────────────────────
   /**
    * The 白嫖 channels — LobsterAI
@@ -1542,7 +1538,7 @@ export function apply(ctx, config) {
     logger.warn?.(`our-free-model: ${surface} admission rejected status=${status} source=${source} reason=${reason}`)
   }
   const api = createApiRoutes({
-    settings, stats, availability, catalog: () => modelRuntime.catalog, state, syncWatcher,
+    settings, stats, availability, leaderboard, catalog: () => modelRuntime.catalog, state, syncWatcher,
     refreshCatalog, refreshAvailability, syncForward, syncRelay, syncEgress, clearLaneBreaker, laneGate,
     extensions, marketStatsClient, nativeCandidate: managementCandidate,
     nativeChannels: () => nativeChannelSnapshot?.list() ?? [], studio: () => pluginStudio,
@@ -2055,9 +2051,10 @@ export function apply(ctx, config) {
     const closing = magpieEngine.close()
     const studioClosing = pluginStudio?.close()
     const marketClosing = marketStatsClient?.then(client => client?.close())
+    const leaderboardClosing = leaderboard?.dispose()
     modelRuntime.dispose()
     stores.dispose()
-    return Promise.all([closing, optionalWorkbench.close(), extensionsClosing, nativeClosing, studioClosing, marketClosing])
+    return Promise.all([closing, optionalWorkbench.close(), extensionsClosing, nativeClosing, studioClosing, marketClosing, leaderboardClosing])
       .finally(() => localGateway.close())
   }, 'our-free-model: stores')
 
@@ -2252,11 +2249,9 @@ export function apply(ctx, config) {
   if (!managed && releaseAnnouncements.pendingVersion !== '') void releaseAnnouncements.refresh()
 
   function emitTopology() {
-    // The composer refreshes on the host LLM service's own notification.
-    // `ctx.emit` from this plugin fiber is not that notification.
-    try { ctx.llm?.emitAdaptersUpdated?.() } catch { /* composition has no llm method */ }
-    try { ctx.emit?.('llm/adapters-updated') } catch { /* no listener surface */ }
-    registration.replace(routes())
+    if (disposed) return
+    const warn = error => logger.warn?.(`our-free-model: catalog notification failed (${error?.message ?? error})`)
+    try { topology.publish(routes())?.catch?.(warn) } catch (error) { warn(error) }
   }
 }
 
@@ -2446,6 +2441,7 @@ async function readMarketStats(client, registry) {
 }
 
 export function createApiRoutes(deps) {
+  const leaderboardApi = createLeaderboardApi(deps.leaderboard)
   return async function handler(req, res, peer) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const marker = '/api/our-free-model'
@@ -2475,6 +2471,11 @@ export function createApiRoutes(deps) {
     })
     try {
       if (routePath.startsWith('/native/')) return await serveCandidateRpc(deps.nativeCandidate, req, res, routePath.slice('/native/'.length))
+      if (routePath === '/leaderboard' || routePath.startsWith('/leaderboard/')) {
+        const suffix = routePath.slice('/leaderboard'.length) || '/'
+        const result = await leaderboardApi.dispatch({ method, path: suffix, query: url.searchParams, readBody: () => readJson(req) })
+        return send(result.status, result.body)
+      }
       if (routePath === '/engine/optional' && method === 'GET') {
         if (!deps.optionalWorkbench) return send(503, { error: 'MAGPIE_OPTIONAL_NOT_AVAILABLE' })
         return send(200, await deps.optionalWorkbench.snapshot())
@@ -2527,7 +2528,7 @@ export function createApiRoutes(deps) {
         return send(200, await deps.quota.view())
       }
       if (method === 'POST' && routePath === '/quota/refresh' && deps.quota) {
-        const body = await readJson(req)
+        const body = (await readJson(req)) ?? {}
         const controller = new AbortController()
         const abort = () => controller.abort()
         req.once('aborted', abort)
@@ -3237,6 +3238,7 @@ export function createApiRoutes(deps) {
         const abort = () => controller.abort(new UpstreamError('Text test cancelled', CODE.aborted))
         res.once?.('close', abort)
         try {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) return send(400, { error: 'invalid body' })
           const result = await deps.testModel(String(body.model ?? ''), body.effort === undefined ? undefined : String(body.effort), { signal: controller.signal })
           if (!controller.signal.aborted) return send(200, result)
           return

@@ -2,6 +2,7 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { createCredentials } from './credentials.mjs'
 import { attachments } from './images.mjs'
 import { toChatMessages, toToolDefs } from '../../../src/messages.js'
+import { compressWithHeadroom } from '../../../src/token-saver/headroom.js'
 import {
   apply, toGenerateOptions, toResponsesGenerateOptions, normalizeReasoningEffort,
   responsesReasoningEffort, normalizeMaxTokens, responsesMaxOutputTokens, markGatewayChannel,
@@ -152,6 +153,22 @@ async function complete(request, id, signal) {
     ?? modelAliases(provider, models).get(incomingModel.toLowerCase())?.model
   if (model === undefined) throw Object.assign(new Error('模型不存在或已停用'), { statusCode: 404 })
   const body = { ...(request.responsesBody ?? request.openAi ?? harnessBody(request)), model: `${provider}/${model}` }
+  // Headroom compresses the exact body this channel is about to send. It fails
+  // open: an unreachable or slow compressor leaves the body untouched.
+  if (request.headroom !== null && typeof request.headroom === 'object') {
+    try {
+      await compressWithHeadroom(body, {
+        wire: Array.isArray(body.input) ? 'responses' : 'chat',
+        enabled: true,
+        url: request.headroom.url,
+        model: `${provider}/${model}`,
+        compressUserMessages: request.headroom.compressUserMessages === true,
+        timeoutMs: request.headroom.timeoutMs,
+        signal,
+        diagnostics: {},
+      })
+    } catch { /* fail open — the channel request proceeds uncompressed */ }
+  }
   const resolved = await ctx.llm.resolveModel(provider, model, signal)
   const effort = normalizeReasoningEffort(request.responses ? responsesReasoningEffort(body) : body.reasoning_effort, resolved, provider, model,
     notice => logger.info(`${request.model}：思考档位 ${notice.requested} ${notice.applied ? `映射为 ${notice.applied}` : '使用模型默认'}`))

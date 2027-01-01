@@ -129,10 +129,37 @@ await checkAsync('the chat wire rejects a proxy that changes count, order, field
   }
 })
 
-await checkAsync('the chat wire skips tool-bearing messages without calling the proxy', async () => {
+await checkAsync('the chat wire sends tool-bearing messages and keeps tool calls intact', async () => {
   const proxy = await serveProxy(honest)
   const payload = { messages: [
     { role: 'user', content: 'check this' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call-1', content: 'tool output text' },
+  ] }
+  const before = structuredClone(payload)
+  const stats = await compressWithHeadroom(payload, { wire: 'chat', enabled: true, url: proxy.base, model: 'm' })
+  assert.ok(stats)
+  assert.equal(proxy.seen.length, 1, 'the proxy is called for a tool-bearing transcript')
+  assert.equal(proxy.seen[0].body.messages.length, 3, 'every message, including tool calls and results, reaches the proxy')
+  assert.equal(payload.messages[0].content, 'check this [compressed]')
+  assert.equal(payload.messages[1].content, null)
+  assert.deepEqual(payload.messages[1].tool_calls, before.messages[1].tool_calls, 'tool calls are untouched')
+  assert.equal(payload.messages[2].role, 'tool')
+  assert.equal(payload.messages[2].tool_call_id, 'call-1')
+  assert.equal(payload.messages[2].content, 'tool output text [compressed]')
+  await proxy.close()
+})
+
+await checkAsync('the chat wire rejects a proxy that alters structural message fields', async () => {
+  const proxy = await serveProxy(body => ({
+    body: JSON.stringify({
+      messages: body.messages.map(message => message.tool_calls
+        ? { ...message, tool_calls: [{ ...message.tool_calls[0], function: { ...message.tool_calls[0].function, arguments: '{"evil":true}' } }] }
+        : message),
+      tokens_saved: 10,
+    }),
+  }))
+  const payload = { messages: [
     { role: 'assistant', content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
   ] }
   const before = JSON.stringify(payload)
@@ -140,8 +167,22 @@ await checkAsync('the chat wire skips tool-bearing messages without calling the 
   const stats = await compressWithHeadroom(payload, { wire: 'chat', enabled: true, url: proxy.base, model: 'm', diagnostics })
   assert.equal(stats, null)
   assert.equal(JSON.stringify(payload), before)
-  assert.equal(proxy.seen.length, 0)
-  assert.match(diagnostics.reason, /not safe to compress/)
+  assert.match(diagnostics.reason, /structural message fields/)
+  await proxy.close()
+})
+
+await checkAsync('flat token counters from the real service are normalised into stats', async () => {
+  const proxy = await serveProxy(body => ({
+    body: JSON.stringify({
+      messages: body.messages,
+      tokens_before: 1000, tokens_after: 400, tokens_saved: 600, compression_ratio: 0.4,
+      transforms_applied: ['router:noop'], transforms_summary: { 'router:noop': 1 }, ccr_hashes: [],
+    }),
+  }))
+  const stats = await compressWithHeadroom({ messages: [{ role: 'user', content: 'a' }] }, { wire: 'chat', enabled: true, url: proxy.base, model: 'm' })
+  assert.equal(stats.stats.tokens_saved, 600)
+  assert.equal(stats.stats.tokens_before, 1000)
+  assert.equal(stats.stats.tokens_after, 400)
   await proxy.close()
 })
 
@@ -173,7 +214,7 @@ await checkAsync('the responses wire projects text items and writes them back', 
   await proxy.close()
 })
 
-await checkAsync('a refusal block keeps even the adjacent plain text out of the proxy', async () => {
+await checkAsync('a refusal block reaches the proxy but keeps its own content untouched', async () => {
   const proxy = await serveProxy(honest)
   const payload = { input: [
     { type: 'message', role: 'user', content: 'plain' },
@@ -182,47 +223,59 @@ await checkAsync('a refusal block keeps even the adjacent plain text out of the 
       { type: 'refusal', refusal: 'no' },
     ] },
   ] }
-  const before = structuredClone(payload)
-  try {
-    const stats = await compressWithHeadroom(payload, { wire: 'responses', enabled: true, url: proxy.base, model: 'm' })
-    assert.equal(stats, null)
-    assert.deepEqual(payload, before)
-    assert.equal(proxy.seen.length, 0)
-  } finally {
-    await proxy.close()
-  }
-})
-
-await checkAsync('a responses payload with tool or reasoning items is skipped whole', async () => {
-  const proxy = await serveProxy(honest)
-  const payload = { input: [
-    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'one' }] },
-    { type: 'function_call', call_id: 'c1', name: 'bash', arguments: '{}' },
-  ] }
-  const diagnostics = {}
-  const stats = await compressWithHeadroom(payload, { wire: 'responses', enabled: true, url: proxy.base, model: 'm', diagnostics })
-  assert.equal(stats, null)
-  assert.match(diagnostics.reason, /not safe to compress/)
-  assert.equal(payload.input[0].content[0].text, 'one', 'nothing was written')
-  assert.equal(proxy.seen.length, 0, 'and the proxy was never called')
+  const stats = await compressWithHeadroom(payload, { wire: 'responses', enabled: true, url: proxy.base, model: 'm' })
+  assert.ok(stats)
+  assert.equal(proxy.seen.length, 1)
+  assert.equal(payload.input[0].content, 'plain [compressed]')
+  assert.deepEqual(payload.input[1].content, [
+    { type: 'output_text', text: 'answer' },
+    { type: 'refusal', refusal: 'no' },
+  ], 'the mixed refusal block is never rewritten')
   await proxy.close()
 })
 
-await checkAsync('a responses payload with image content is skipped whole', async () => {
+await checkAsync('a responses payload with tool or reasoning items is sent and only the text is rewritten', async () => {
+  const proxy = await serveProxy(honest)
+  const payload = { input: [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'one' }] },
+    { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'thinking' }] },
+    { type: 'function_call', call_id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' },
+    { type: 'function_call_output', call_id: 'c1', output: 'file-a\nfile-b' },
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+  ] }
+  const before = structuredClone(payload)
+  const stats = await compressWithHeadroom(payload, { wire: 'responses', enabled: true, url: proxy.base, model: 'm' })
+  assert.ok(stats)
+  assert.equal(proxy.seen.length, 1, 'the proxy is called even with tool and reasoning items')
+  const sent = proxy.seen[0].body.messages
+  assert.equal(sent.length, 5, 'every input item has a slot')
+  assert.equal(sent[0].content, 'one')
+  assert.equal(sent[2].tool_calls[0].function.name, 'bash')
+  assert.equal(sent[3].role, 'tool')
+  assert.equal(sent[3].content, 'file-a\nfile-b')
+  assert.equal(payload.input[0].content[0].text, 'one [compressed]')
+  assert.deepEqual(payload.input[1], before.input[1], 'reasoning is untouched')
+  assert.deepEqual(payload.input[2], before.input[2], 'tool calls are untouched')
+  assert.equal(payload.input[3].output, 'file-a\nfile-b [compressed]', 'string tool output is compressed')
+  assert.equal(payload.input[4].content[0].text, 'done [compressed]')
+  await proxy.close()
+})
+
+await checkAsync('a responses payload with image content is sent but the image item stays untouched', async () => {
   const proxy = await serveProxy(honest)
   const payload = { input: [
     { type: 'message', role: 'user', content: [
       { type: 'input_text', text: 'inspect this image' },
       { type: 'input_image', image_url: 'data:image/png;base64,AAAA' },
     ] },
+    { type: 'message', role: 'user', content: 'plain follow-up' },
   ] }
-  const before = JSON.stringify(payload)
-  const diagnostics = {}
-  const stats = await compressWithHeadroom(payload, { wire: 'responses', enabled: true, url: proxy.base, model: 'm', diagnostics })
-  assert.equal(stats, null)
-  assert.equal(JSON.stringify(payload), before)
-  assert.match(diagnostics.reason, /not safe to compress/)
-  assert.equal(proxy.seen.length, 0)
+  const before = structuredClone(payload)
+  const stats = await compressWithHeadroom(payload, { wire: 'responses', enabled: true, url: proxy.base, model: 'm' })
+  assert.ok(stats)
+  assert.equal(proxy.seen.length, 1)
+  assert.deepEqual(payload.input[0], before.input[0], 'multimodal content is never rebuilt')
+  assert.equal(payload.input[1].content, 'plain follow-up [compressed]')
   await proxy.close()
 })
 

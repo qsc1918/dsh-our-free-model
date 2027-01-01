@@ -16,16 +16,18 @@
  * body barely shrank, which is not a failure but it is not a saving either, and
  * reporting it as one would make the panel flatter the proxy.
  *
- * The wire adaptation is the part this port owns. `/v1/compress` only
- * understands OpenAI chat messages, and this plugin builds three shapes:
+ * The wire adaptation is the part this port owns. `/v1/compress` takes OpenAI
+ * chat messages, and this plugin builds three shapes:
  *
- * - `chat` — already OpenAI messages; only plain role/content messages are sent
- *   and replaced. Tool-bearing or structured messages skip the whole pass rather
- *   than risk rebuilding a shape this module does not own.
- * - `responses` — skipped when any input item is not a plain message (tool and
- *   reasoning items do not survive a round trip); otherwise each item's text is
- *   projected, compressed and written back per item, with the item count and
- *   order verified before anything is written.
+ * - `chat` — the transcript is sent as-is, including tool calls and tool
+ *   results. Only a message's own string `content` may be rewritten; every
+ *   structural field (`tool_calls`, `tool_call_id`, `name`, ...) must come back
+ *   identical or the whole pass is abandoned.
+ * - `responses` — every input item gets a slot in an OpenAI-chat projection so
+ *   the whole transcript reaches the proxy: tool calls become assistant
+ *   `tool_calls`, tool outputs become `tool` messages, reasoning/multimodal
+ *   items become read-only placeholders. Only plain text owned by a message or
+ *   a string tool output is written back; count and order are verified first.
  * - `messages` — Anthropic blocks are never rebuilt. Each message's *text* is
  *   projected, compressed, and written back into the same slot; messages whose
  *   content is not pure text (tool results, images, tool_use) are sent as empty
@@ -45,6 +47,8 @@ const DEFAULT_TIMEOUT_MS = 3000
 /** Below this share of shrink, a reported token delta is treated as phantom. */
 const MIN_SHRINK_RATIO = 0.05
 const MAX_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024
+/** Responses text-part types the compressor may see and rewrite in place. */
+const PURE_RESPONSES_PART_TYPES = new Set(['input_text', 'output_text', 'text'])
 
 export const HEADROOM_DEFAULT_TIMEOUT_MS = DEFAULT_TIMEOUT_MS
 
@@ -157,6 +161,9 @@ async function callCompress(url, messages, model, timeoutMs, compressUserMessage
     setDiagnostic(diagnostics, 'proxy response missing messages[]')
     return null
   }
+  // Normalise both the real service's flat counters and the older nested shape
+  // so callers always read `data.stats.tokens_saved`.
+  data.stats = headroomStats(data)
   return data
 }
 
@@ -194,24 +201,36 @@ async function readJsonBounded(response, maxBytes = MAX_PROXY_RESPONSE_BYTES) {
 
 // ── wire projections ─────────────────────────────────────────────────────────
 
-/** Responses items that are not plain messages do not survive a round trip. */
-const PURE_RESPONSES_PART_TYPES = new Set(['input_text', 'output_text', 'text'])
+function sameJson(a, b) {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  if (Array.isArray(a)) return a.length === b.length && a.every((row, index) => sameJson(row, b[index]))
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  return keys.every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]))
+}
 
-function hasUnsafeResponsesInput(body) {
-  if (!Array.isArray(body?.input)) return false
-  return body.input.some(item => {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return false
-    if (typeof item.type === 'string' && item.type !== 'message') return true
-    const content = item.content
-    if (typeof content === 'string') return false
-    if (!Array.isArray(content)) return content !== undefined
-    return content.some(part => {
-      if (typeof part === 'string') return false
-      if (!part || typeof part !== 'object' || Array.isArray(part)) return true
-      if (!PURE_RESPONSES_PART_TYPES.has(part.type) || typeof part.text !== 'string') return true
-      return Object.keys(part).some(key => key !== 'type' && key !== 'text')
-    })
-  })
+function cloneJson(value) {
+  try { return structuredClone(value) } catch { return JSON.parse(JSON.stringify(value)) }
+}
+
+/** The service answers with flat token counters; older contracts nest them under `stats`. */
+function headroomStats(data) {
+  const nested = data?.stats !== null && typeof data?.stats === 'object' ? data.stats : null
+  const read = key => {
+    const value = nested?.[key] ?? data?.[key]
+    const number = Number(value)
+    return Number.isFinite(number) ? number : 0
+  }
+  return {
+    ...(nested ?? {}),
+    tokens_before: read('tokens_before'),
+    tokens_after: read('tokens_after'),
+    tokens_saved: read('tokens_saved'),
+    compression_ratio: Number(nested?.compression_ratio ?? data?.compression_ratio) || 0,
+    transforms_applied: Array.isArray(data?.transforms_applied) ? data.transforms_applied : (Array.isArray(nested?.transforms_applied) ? nested.transforms_applied : []),
+  }
 }
 
 function textOfOpenAiContent(content) {
@@ -302,44 +321,106 @@ function applyClaudeMessages(body, projection, compressed, diagnostics) {
 }
 
 /**
- * Project a Responses `input` array the same way. The caller has already
- * refused arrays holding non-message items, so every entry here is a message.
+ * Project a Responses `input` array onto the OpenAI chat shape the compressor
+ * speaks, without ever rebuilding the items themselves.
+ *
+ * Every item gets one slot in the projection so the count and order can be
+ * verified on the way back. Only plain text that lives in an item's own
+ * top-level field is writable: a message's string content (or its single text
+ * part), and a function/custom tool call output's string. Calls, reasoning and
+ * structured/multimodal items travel as read-only placeholders and are never
+ * written back — the proxy sees the whole transcript, and the caller's payload
+ * keeps every byte of the parts this module does not own.
  */
 function projectResponsesInput(body) {
   const slots = []
   const messages = []
   for (const item of body.input) {
-    const text = textOfOpenAiContent(item?.content) ?? ''
-    const role = ['assistant', 'system', 'developer'].includes(item?.role) ? item.role : 'user'
-    messages.push({ role, content: text })
-    slots.push({ kind: 'message', item })
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      messages.push({ role: 'user', content: '' })
+      slots.push({ kind: 'readonly', role: 'user' })
+      continue
+    }
+    const type = typeof item.type === 'string' ? item.type : 'message'
+    if (type === 'message') {
+      const role = item.role === 'assistant' ? 'assistant' : ['system', 'developer'].includes(item.role) ? 'system' : 'user'
+      const content = item.content
+      if (typeof content === 'string') {
+        messages.push({ role, content })
+        slots.push({ kind: 'content', role, item })
+      } else if (Array.isArray(content) && content.length === 1 && content[0] !== null && typeof content[0] === 'object'
+        && PURE_RESPONSES_PART_TYPES.has(content[0].type) && typeof content[0].text === 'string') {
+        messages.push({ role, content: content[0].text })
+        slots.push({ kind: 'part', role, part: content[0] })
+      } else {
+        messages.push({ role, content: textOfOpenAiContent(content) ?? '' })
+        slots.push({ kind: 'readonly', role })
+      }
+      continue
+    }
+    if (type === 'function_call' || type === 'custom_tool_call') {
+      const args = type === 'function_call'
+        ? (typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? ''))
+        : (typeof item.input === 'string' ? item.input : JSON.stringify(item.input ?? ''))
+      messages.push({ role: 'assistant', content: null, tool_calls: [{
+        id: String(item.call_id ?? item.id ?? 'call'), type: 'function',
+        function: { name: String(item.name ?? 'function'), arguments: args },
+      }] })
+      slots.push({ kind: 'readonly', role: 'assistant' })
+      continue
+    }
+    if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+      const field = 'output'
+      const output = item[field]
+      const text = typeof output === 'string' ? output : textOfOpenAiContent(output) ?? JSON.stringify(output ?? '')
+      messages.push({ role: 'tool', tool_call_id: String(item.call_id ?? ''), content: text })
+      slots.push(typeof output === 'string' ? { kind: 'output', role: 'tool', item, field } : { kind: 'readonly', role: 'tool' })
+      continue
+    }
+    if (type === 'reasoning') {
+      messages.push({ role: 'assistant', content: '' })
+      slots.push({ kind: 'readonly', role: 'assistant' })
+      continue
+    }
+    messages.push({ role: 'user', content: typeof item.content === 'string' ? item.content : textOfOpenAiContent(item.content) ?? '' })
+    slots.push({ kind: 'readonly', role: 'user' })
   }
   return { messages, slots }
 }
 
 function applyResponsesInput(slots, compressed, diagnostics) {
-  if (compressed.length !== slots.length) {
+  if (!Array.isArray(compressed) || compressed.length !== slots.length) {
     setDiagnostic(diagnostics, 'proxy response did not match the input count')
     return false
   }
   const updates = []
   for (let index = 0; index < slots.length; index += 1) {
     const returned = compressed[index]
-    if (returned?.role !== slots[index].item.role) {
+    const slot = slots[index]
+    if (!returned || typeof returned !== 'object' || Array.isArray(returned) || returned.role !== slot.role) {
       setDiagnostic(diagnostics, 'proxy response did not preserve input order')
       return false
     }
-    const text = textOfOpenAiContent(returned?.content)
-    if (text === null || text === '') {
+    if (slot.kind === 'readonly') continue
+    const text = typeof returned.content === 'string' ? returned.content : null
+    if (text === null) {
       setDiagnostic(diagnostics, 'proxy response missing text content for an input item')
       return false
     }
-    const item = slots[index].item
-    const type = item.content?.[0]?.type === 'output_text' ? 'output_text' : 'input_text'
-    const content = typeof item.content === 'string' ? text : [{ type, text }]
-    updates.push({ item, content })
+    const original = slot.kind === 'part' ? slot.part.text : slot.item[slot.field ?? 'content']
+    if ((original.length > 0 && text.length === 0) || (original.length === 0 && text.length > 0)) {
+      setDiagnostic(diagnostics, 'proxy response emptied or invented input content')
+      return false
+    }
+    if (slot.kind === 'content') updates.push({ item: slot.item, content: text })
+    else if (slot.kind === 'part') updates.push({ part: slot.part, text })
+    else updates.push({ item: slot.item, field: slot.field, text })
   }
-  for (const update of updates) update.item.content = update.content
+  for (const update of updates) {
+    if (update.part) update.part.text = update.text
+    else if (update.field) update.item[update.field] = update.text
+    else update.item.content = update.content
+  }
   return true
 }
 
@@ -352,14 +433,11 @@ function applyResponsesInput(slots, compressed, diagnostics) {
 function projectChatMessages(body, diagnostics) {
   const messages = []
   for (const message of body.messages) {
-    if (!message || typeof message !== 'object' || Array.isArray(message)
-      || !['system', 'user', 'assistant'].includes(message.role)
-      || typeof message.content !== 'string'
-      || Object.keys(message).some(key => key !== 'role' && key !== 'content')) {
-      setDiagnostic(diagnostics, 'skipped: chat message with tools or structured content is not safe to compress')
+    if (!message || typeof message !== 'object' || Array.isArray(message) || typeof message.role !== 'string') {
+      setDiagnostic(diagnostics, 'skipped: chat payload carries a non-message entry')
       return null
     }
-    messages.push({ role: message.role, content: message.content })
+    messages.push(cloneJson(message))
   }
   return messages
 }
@@ -371,25 +449,37 @@ function applyChatMessages(body, sent, compressed, diagnostics) {
   }
   const next = []
   for (let index = 0; index < sent.length; index += 1) {
+    const original = sent[index]
     const returned = compressed[index]
-    if (!returned || typeof returned !== 'object' || Array.isArray(returned) || returned.role !== sent[index].role) {
+    if (!returned || typeof returned !== 'object' || Array.isArray(returned) || returned.role !== original.role) {
       setDiagnostic(diagnostics, 'proxy response did not preserve message order')
       return false
     }
-    if (Object.keys(returned).some(key => key !== 'role' && key !== 'content')) {
+    if (Object.keys(returned).some(key => !Object.hasOwn(original, key))) {
       setDiagnostic(diagnostics, 'proxy response added unsupported message fields')
       return false
     }
-    if (typeof returned.content !== 'string') {
-      setDiagnostic(diagnostics, 'proxy response missing text content for a message')
-      return false
+    for (const key of Object.keys(original)) {
+      if (key === 'content') continue
+      if (!sameJson(returned[key], original[key])) {
+        setDiagnostic(diagnostics, 'proxy response altered structural message fields')
+        return false
+      }
     }
-    if ((sent[index].content.length > 0 && returned.content.length === 0)
-      || (sent[index].content.length === 0 && returned.content.length > 0)) {
-      setDiagnostic(diagnostics, 'proxy response emptied or invented message content')
-      return false
+    const updated = { ...original }
+    if (typeof original.content === 'string') {
+      if (typeof returned.content !== 'string') {
+        setDiagnostic(diagnostics, 'proxy response missing text content for a message')
+        return false
+      }
+      if ((original.content.length > 0 && returned.content.length === 0)
+        || (original.content.length === 0 && returned.content.length > 0)) {
+        setDiagnostic(diagnostics, 'proxy response emptied or invented message content')
+        return false
+      }
+      updated.content = returned.content
     }
-    next.push({ role: returned.role, content: returned.content })
+    next.push(updated)
   }
   body.messages = next
   return true
@@ -446,12 +536,9 @@ export async function compressWithHeadroom(payload, options = {}) {
     }
 
     if (wire === 'responses') {
-      // Tool and reasoning items cannot be rebuilt from compressed text, so the
-      // whole pass is skipped rather than risk mangling them (#1998 upstream).
-      if (hasUnsafeResponsesInput(payload)) {
-        setDiagnostic(diagnostics, 'skipped: responses tool/reasoning input is not safe to compress')
-        return null
-      }
+      // Tool calls, outputs, reasoning and structured messages all travel: the
+      // proxy rewrites only the plain text it can compress, while calls and
+      // structure stay read-only and are verified untouched on the way back.
       if (!Array.isArray(payload.input) || payload.input.length === 0) {
         setDiagnostic(diagnostics, 'the responses payload carries no input')
         return null
@@ -490,9 +577,10 @@ export async function compressWithHeadroom(payload, options = {}) {
 /** The service's own token accounting, as one log line. */
 export function formatHeadroomLog(stats) {
   if (!stats) return null
-  const before = stats.tokens_before || 0
-  const delta = stats.tokens_saved || 0
-  const after = stats.tokens_after || 0
+  const counts = headroomStats(stats)
+  const before = counts.tokens_before || 0
+  const delta = counts.tokens_saved || 0
+  const after = counts.tokens_after || 0
   const percent = before > 0 ? ((delta / before) * 100).toFixed(1) : '0'
   return `reported token delta=${delta} before=${before}${after ? ` after=${after}` : ''} (${percent}%)`.trim()
 }
@@ -517,7 +605,9 @@ export function formatHeadroomSizeLog(diagnostics) {
  * panel would claim a saving this machine never made.
  */
 export function isHeadroomPhantomSavings(stats, diagnostics, minShrinkRatio = MIN_SHRINK_RATIO) {
-  if (!stats?.tokens_saved || stats.tokens_saved <= 0) return false
+  if (!stats) return false
+  const saved = headroomStats(stats).tokens_saved
+  if (!saved || saved <= 0) return false
   const before = diagnostics?.before?.bodyBytes || 0
   const after = diagnostics?.after?.bodyBytes || 0
   if (before <= 0 || after <= 0) return false
@@ -556,13 +646,14 @@ export async function probeHeadroom(url, { timeoutMs = DEFAULT_TIMEOUT_MS, signa
       return { ok: false, status: response.status, message: 'answered, but not with JSON', endpoint: maskEndpoint(endpoint) }
     }
     if (!Array.isArray(data?.messages)) return { ok: false, status: response.status, message: 'answered, but the response has no messages[]', endpoint: maskEndpoint(endpoint) }
-    const saved = Number(data?.stats?.tokens_saved) || 0
+    const counts = headroomStats(data)
+    const saved = counts.tokens_saved || 0
     return {
       ok: true,
       status: response.status,
       message: saved > 0 ? `the service answered and reported ${saved} token(s) saved on a one-line ping` : 'the service answered the contract',
       endpoint: maskEndpoint(endpoint),
-      stats: data.stats ?? null,
+      stats: counts,
     }
   } catch (error) {
     if (error?.name === 'AbortError') return { ok: false, status: 0, message: `no answer within ${normalizeTimeout(timeoutMs)}ms`, endpoint: maskEndpoint(endpoint) }

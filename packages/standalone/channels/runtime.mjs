@@ -1,4 +1,5 @@
 import { recordAccountHealth } from '../../../src/health-stats.js'
+import fs from 'node:fs'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { foldForwardOutcome } from '../../../src/core/completion.js'
@@ -23,6 +24,23 @@ function expressionLauncherOptions() {
   // preload subset; never resend node:test's synthesized flags to a Worker.
   if (expressionLauncher || execArgv.length > 0) return { execArgv }
   return {}
+}
+
+/** Read the Headroom switch fresh on every request so toggling it needs no restart. */
+function headroomConfig(dataDir) {
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(dataDir, 'settings.json'), 'utf8'))
+    const saver = settings?.tokenSaver
+    if (saver?.enabled === false) return null
+    const headroom = saver?.headroom
+    if (headroom?.enabled !== true || typeof headroom.url !== 'string' || headroom.url.trim() === '') return null
+    const timeoutMs = Number(headroom.timeoutMs)
+    return {
+      url: headroom.url.trim(),
+      compressUserMessages: headroom.compressUserMessages === true,
+      timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.trunc(timeoutMs) : 3000,
+    }
+  } catch { return null }
 }
 
 /** 一实例一 Worker，避免原渠道业务的模块单例串目录、串账号。 */
@@ -133,7 +151,10 @@ export async function createChannelRuntime({ dataDir, logger = console, stats, o
       let workerFailure
       try {
         const { signal, ...wire } = request
-        await call('complete', { request: wire }, signal, chunk => {
+        // Headroom runs on the worker's final wire body, so channel requests go
+        // through the same compressor as the built-in lanes whenever it is on.
+        const headroom = headroomConfig(dataDir)
+        await call('complete', { request: headroom ? { ...wire, headroom } : wire }, signal, chunk => {
           if (!first) first = Date.now()
           foldForwardOutcome(outcome, chunk)
           onChunk?.(chunk)
